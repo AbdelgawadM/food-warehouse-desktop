@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 
 from account_view import AccountView, LoginDialog
 from accounts import Accounts
+from backup_view import BackupView
 from catalog import Catalog
 from catalog_view import CatalogView
 from internal_view import InternalView
@@ -94,6 +95,8 @@ def main() -> int:
         window.addTab(IssueView(inventory, session), "الصرف")
         window.addTab(IssueHistory(inventory, session), "سجل الصرف")
         window.addTab(AccountView(accounts, session), "الحساب")
+        if session.role == "admin":
+            window.addTab(BackupView(accounts, session), "النسخ الاحتياطي")
     except (OSError, sqlite3.Error):
         QMessageBox.critical(None, "المستودعات", "تعذّر فتح قاعدة بيانات التطبيق.")
         return 1
