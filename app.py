@@ -7,9 +7,11 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QStandardPaths
 from PySide6.QtWidgets import (
     QApplication, QLabel, QLineEdit, QListWidget, QMessageBox,
-    QPushButton, QVBoxLayout, QWidget,
+    QPushButton, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from catalog import Catalog
+from catalog_view import CatalogView
 from storage import WarehouseDirectory
 
 
@@ -62,7 +64,13 @@ def main() -> int:
     try:
         if not data_dir:
             raise OSError("Application data directory unavailable")
-        window = WarehouseWindow(WarehouseDirectory(Path(data_dir) / "warehouse.sqlite3"))
+        database_path = Path(data_dir) / "warehouse.sqlite3"
+        directory = WarehouseDirectory(database_path)
+        window = QTabWidget()
+        window.setWindowTitle("نظام إدارة المستودعات الغذائية")
+        window.resize(820, 680)
+        window.addTab(WarehouseWindow(directory), "المستودعات")
+        window.addTab(CatalogView(Catalog(database_path)), "الأصناف والتعيين")
     except (OSError, sqlite3.Error):
         QMessageBox.critical(None, "المستودعات", "تعذّر فتح قاعدة بيانات التطبيق.")
         return 1
