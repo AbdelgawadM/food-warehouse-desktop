@@ -49,6 +49,25 @@ class Inventory:
                     expires_on TEXT
                 );
                 CREATE INDEX IF NOT EXISTS stock_lines_item ON stock_lines(item_id, document_id);
+                CREATE TABLE IF NOT EXISTS internal_documents (
+                    id INTEGER PRIMARY KEY,
+                    kind TEXT NOT NULL CHECK(kind IN ('production', 'consumption')),
+                    warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
+                    operator_id INTEGER NOT NULL REFERENCES users(id),
+                    operation_date TEXT NOT NULL,
+                    beneficiaries INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS internal_lines (
+                    id INTEGER PRIMARY KEY,
+                    document_id INTEGER NOT NULL REFERENCES internal_documents(id),
+                    item_id INTEGER NOT NULL REFERENCES items(id),
+                    direction TEXT NOT NULL CHECK(direction IN ('used', 'produced', 'waste')),
+                    amount TEXT NOT NULL,
+                    measure TEXT NOT NULL,
+                    base_amount TEXT NOT NULL,
+                    base_measure TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS internal_lines_item ON internal_lines(item_id, document_id);
             """)
 
     @contextmanager
@@ -71,8 +90,15 @@ class Inventory:
             JOIN stock_documents ON stock_documents.id = document_id
             WHERE warehouse_id = ? AND item_id = ? AND base_measure = ?
         """, (warehouse_id, item_id, base_measure))
-        return sum((Decimal(value) if kind == "receipt" else -Decimal(value)
-                    for kind, value in rows), Decimal(0))
+        balance = sum((Decimal(value) if kind == "receipt" else -Decimal(value)
+                       for kind, value in rows), Decimal(0))
+        changes = db.execute("""
+            SELECT direction, base_amount FROM internal_lines
+            JOIN internal_documents ON internal_documents.id = document_id
+            WHERE warehouse_id = ? AND item_id = ? AND base_measure = ? AND direction != 'waste'
+        """, (warehouse_id, item_id, base_measure))
+        return balance + sum((Decimal(value) if direction == "produced" else -Decimal(value)
+                              for direction, value in changes), Decimal(0))
 
     def receive(self, session, warehouse_id, assignment_id, item_id, amount, operation_date,
                 reference="", supplier="", notes="", expires_on=None):
@@ -169,3 +195,48 @@ class Inventory:
                     OR d.unit_id = (SELECT unit_id FROM users WHERE id = ?))
                 ORDER BY d.id DESC, l.id
             """, (session.account_id, session.account_id)).fetchall()
+
+    def record_internal(self, session, warehouse_id, kind, operation_date, rows, beneficiaries=None):
+        date.fromisoformat(operation_date)
+        if kind not in ("production", "consumption") or not rows:
+            raise ValueError("حدد النوع وأضف البنود.")
+        rows = list(rows)
+        directions = {row[1] for row in rows}
+        if kind == "consumption" and (directions != {"used"} or not beneficiaries or beneficiaries < 1):
+            raise ValueError("حدد عدد المستفيدين وبنود الاستهلاك.")
+        if kind == "production" and not (
+            {"used", "produced"} <= directions <= {"used", "produced", "waste"}
+        ):
+            raise ValueError("أضف مواد خام وناتجًا واحدًا على الأقل.")
+        required = {}
+        wastes = {}
+        lines = []
+        for item, direction, amount, measure in rows:
+            if item is None:
+                raise ValueError("اختر صنفًا لكل بند.")
+            base, base_measure = self.to_base(amount, measure)
+            key = (item, base_measure)
+            if direction == "used":
+                required[key] = required.get(key, Decimal(0)) + base
+            if direction == "waste":
+                wastes[key] = wastes.get(key, Decimal(0)) + base
+            lines.append((item, direction, str(amount), measure, str(base), base_measure))
+        if any(value > required.get(key, Decimal(0)) for key, value in wastes.items()):
+            raise ValueError("فاقد الصنف جزء من الكمية الخام المستخدمة ولا يتجاوزها.")
+
+        with self.write() as db:
+            roles = ("admin",) if kind == "production" else ("admin", "manager")
+            Accounts.require(db, session, *roles)
+            for (item, measure), amount in required.items():
+                if self.balance(db, warehouse_id, item, measure) < amount:
+                    raise ValueError("الرصيد غير كافٍ لجميع البنود الداخلة في العملية.")
+            document = db.execute("""
+                INSERT INTO internal_documents(kind, warehouse_id, operator_id, operation_date, beneficiaries)
+                VALUES (?, ?, ?, ?, ?)
+            """, (kind, warehouse_id, session.account_id, operation_date, beneficiaries))
+            db.executemany("""
+                INSERT INTO internal_lines(
+                    document_id, item_id, direction, amount, measure, base_amount, base_measure
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, ((document.lastrowid, *line) for line in lines))
+            return document.lastrowid

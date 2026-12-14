@@ -35,10 +35,16 @@ class StockOverview(QWidget):
             db.execute("BEGIN")
             Accounts.require(db, self.session, "admin", "manager")
             keys = db.execute("""
-                SELECT DISTINCT warehouses.name, items.name, d.warehouse_id, l.item_id, base_measure
-                FROM stock_lines l JOIN stock_documents d ON d.id = document_id
-                JOIN warehouses ON warehouses.id = d.warehouse_id JOIN items ON items.id = l.item_id
-                ORDER BY warehouses.name, items.name
+                WITH balances(warehouse_id, item_id, base_measure) AS (
+                    SELECT d.warehouse_id, l.item_id, l.base_measure
+                    FROM stock_lines l JOIN stock_documents d ON d.id = l.document_id
+                    UNION
+                    SELECT d.warehouse_id, l.item_id, l.base_measure
+                    FROM internal_lines l JOIN internal_documents d ON d.id = l.document_id
+                )
+                SELECT warehouses.name, items.name, balances.warehouse_id, balances.item_id, base_measure
+                FROM balances JOIN warehouses ON warehouses.id = balances.warehouse_id
+                JOIN items ON items.id = balances.item_id ORDER BY warehouses.name, items.name
             """).fetchall()
             balances = [
                 (warehouse, name, self.inventory.balance(db, warehouse_id, item_id, measure), measure)

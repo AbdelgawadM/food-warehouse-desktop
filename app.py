@@ -14,6 +14,7 @@ from account_view import AccountView, LoginDialog
 from accounts import Accounts
 from catalog import Catalog
 from catalog_view import CatalogView
+from internal_view import InternalView
 from inventory import Inventory
 from inventory_view import IssueHistory, IssueView, ReceiptView
 from reports_view import StockOverview
@@ -87,6 +88,9 @@ def main() -> int:
         if session.role in ("admin", "manager"):
             window.addTab(StockOverview(inventory, session), "أرصدة المخزون")
             window.addTab(ReceiptView(inventory, session), "الوارد")
+            window.addTab(InternalView(inventory, session, "consumption"), "الاستهلاك الداخلي")
+        if session.role == "admin":
+            window.addTab(InternalView(inventory, session, "production"), "الإنتاج")
         window.addTab(IssueView(inventory, session), "الصرف")
         window.addTab(IssueHistory(inventory, session), "سجل الصرف")
         window.addTab(AccountView(accounts, session), "الحساب")
