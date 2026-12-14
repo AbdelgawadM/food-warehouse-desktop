@@ -10,6 +10,8 @@ from PySide6.QtWidgets import (
     QPushButton, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from account_view import AccountView, LoginDialog
+from accounts import Accounts
 from catalog import Catalog
 from catalog_view import CatalogView
 from storage import WarehouseDirectory
@@ -66,11 +68,18 @@ def main() -> int:
             raise OSError("Application data directory unavailable")
         database_path = Path(data_dir) / "warehouse.sqlite3"
         directory = WarehouseDirectory(database_path)
+        accounts = Accounts(database_path)
+        login = LoginDialog(accounts)
+        if not login.exec():
+            return 0
+        session = login.session
         window = QTabWidget()
         window.setWindowTitle("نظام إدارة المستودعات الغذائية")
         window.resize(820, 680)
-        window.addTab(WarehouseWindow(directory), "المستودعات")
-        window.addTab(CatalogView(Catalog(database_path)), "الأصناف والتعيين")
+        if session.role == "admin":
+            window.addTab(WarehouseWindow(directory), "المستودعات")
+            window.addTab(CatalogView(Catalog(database_path)), "الأصناف والتعيين")
+        window.addTab(AccountView(accounts, session), "الحساب")
     except (OSError, sqlite3.Error):
         QMessageBox.critical(None, "المستودعات", "تعذّر فتح قاعدة بيانات التطبيق.")
         return 1
