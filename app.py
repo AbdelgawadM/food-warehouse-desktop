@@ -16,6 +16,7 @@ from catalog import Catalog
 from catalog_view import CatalogView
 from inventory import Inventory
 from inventory_view import IssueHistory, IssueView, ReceiptView
+from reports_view import StockOverview
 from storage import WarehouseDirectory
 
 
@@ -84,6 +85,7 @@ def main() -> int:
             window.addTab(WarehouseWindow(directory), "المستودعات")
             window.addTab(CatalogView(catalog), "الأصناف والتعيين")
         if session.role in ("admin", "manager"):
+            window.addTab(StockOverview(inventory, session), "أرصدة المخزون")
             window.addTab(ReceiptView(inventory, session), "الوارد")
         window.addTab(IssueView(inventory, session), "الصرف")
         window.addTab(IssueHistory(inventory, session), "سجل الصرف")

@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from account_view import show_error
+from reports_view import print_voucher
 
 
 def today_input():
@@ -181,10 +182,29 @@ class IssueHistory(QWidget):
         self.table.setHorizontalHeaderLabels(labels)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         layout.addWidget(self.table)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        for label, pdf in (("حفظ إذن الصرف PDF", True), ("طباعة إذن الصرف", False)):
+            button = QPushButton(label)
+            button.clicked.connect(lambda checked=False, pdf=pdf: self.output(pdf))
+            layout.addWidget(button)
         refresh = QPushButton("تحديث السجل")
         refresh.clicked.connect(self.refresh)
         layout.addWidget(refresh)
         self.refresh()
+
+    def output(self, pdf):
+        row = self.table.currentRow()
+        if row < 0:
+            QMessageBox.warning(self, "إذن الصرف", "اختر عملية من السجل أولًا.")
+            return
+        number = self.table.item(row, 0).text()
+        try:
+            rows = [entry for entry in self.inventory.history(self.session) if str(entry[0]) == number]
+        except (PermissionError, sqlite3.Error) as error:
+            show_error(self, error)
+            return
+        if rows:
+            print_voucher(self, rows, pdf)
 
     def refresh(self):
         try:
