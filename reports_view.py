@@ -107,3 +107,181 @@ def print_voucher(parent, rows, pdf):
     elif not QPrintDialog(printer, parent).exec():
         return
     voucher_document(rows).print_(printer)
+
+
+class PeriodReports(QWidget):
+    """Read-only reports over actual committed stock movements."""
+
+    REPORTS = (
+        ("التخزين", ("رقم العملية", "التاريخ", "المستودع", "نوع التعيين", "الصنف", "الكمية",
+                     "القياس", "المورد", "المستند")),
+        ("الصرف التفصيلي", ("رقم العملية", "التاريخ", "الوحدة", "نوع التعيين", "المستفيدون",
+                            "الأيام", "الصنف", "الكمية", "القياس")),
+        ("إجمالي صرف الوحدات", ()),
+        ("الاستهلاك الداخلي", ("رقم العملية", "التاريخ", "المستودع", "المستفيدون", "الصنف", "الكمية", "القياس")),
+    )
+
+    def __init__(self, inventory, session):
+        super().__init__()
+        from PySide6.QtCore import QDate
+        from PySide6.QtWidgets import QComboBox, QDateEdit, QFormLayout, QLineEdit
+
+        self.inventory, self.session = inventory, session
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        layout.addLayout(form)
+        self.report = QComboBox()
+        self.report.addItems([name for name, _ in self.REPORTS])
+        self.start, self.end = QDateEdit(QDate.currentDate()), QDateEdit(QDate.currentDate())
+        self.start.setDate(QDate.currentDate().addDays(1 - QDate.currentDate().day()))
+        for field in (self.start, self.end):
+            field.setCalendarPopup(True)
+        self.period = QComboBox()
+        self.period.addItems(("شهري", "يومي", "أسبوعي", "سنوي", "مخصص"))
+        self.search = QLineEdit()
+        self.summary = QLabel()
+        for label, field in (("التقرير", self.report), ("الفترة", self.period), ("من", self.start),
+                             ("إلى", self.end), ("بحث بالصنف أو الوحدة", self.search)):
+            form.addRow(label, field)
+        self.period.currentIndexChanged.connect(self.set_period)
+        self.table = QTableWidget()
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        layout.addWidget(self.summary)
+        layout.addWidget(self.table)
+        for label, callback in (("عرض التقرير", self.refresh), ("Excel", self.save_excel),
+                                ("حفظ PDF", lambda: self.print_report(True)), ("طباعة", lambda: self.print_report(False))):
+            button = QPushButton(label)
+            button.clicked.connect(callback)
+            layout.addWidget(button)
+        self.refresh()
+
+    def set_period(self, index):
+        from PySide6.QtCore import QDate
+
+        now = QDate.currentDate()
+        start = {
+            0: QDate(now.year(), now.month(), 1),
+            1: now,
+            2: now.addDays(1 - now.dayOfWeek()),
+            3: QDate(now.year(), 1, 1),
+        }.get(index)
+        if start is not None:
+            self.start.setDate(start)
+            self.end.setDate(now)
+
+    def read_rows(self):
+        from collections import defaultdict
+        from decimal import Decimal
+
+        start, end = (field.date().toString("yyyy-MM-dd") for field in (self.start, self.end))
+        if start > end:
+            raise ValueError("تاريخ البداية يجب أن يسبق تاريخ النهاية.")
+        index = self.report.currentIndex()
+        title, headers = self.REPORTS[index]
+        needle = self.search.text().strip().casefold()
+        with closing(self.inventory.accounts.connect()) as db:
+            Accounts.require(db, self.session, "admin", "manager")
+            if index == 0:
+                rows = db.execute("""
+                    SELECT d.id, operation_date, warehouses.name, assignment_types.name,
+                           items.name, amount, measure, supplier, reference
+                    FROM stock_documents d JOIN stock_lines l ON l.document_id = d.id
+                    JOIN items ON items.id = l.item_id JOIN warehouses ON warehouses.id = warehouse_id
+                    JOIN assignment_types ON assignment_types.id = assignment_id
+                    WHERE d.kind = 'receipt' AND operation_date BETWEEN ? AND ?
+                    ORDER BY operation_date, d.id, l.id
+                """, (start, end)).fetchall()
+                rows = [row for row in rows if needle in row[4].casefold()]
+            elif index in (1, 2):
+                rows = db.execute("""
+                    SELECT d.id, operation_date, units.name, assignment_types.name, beneficiaries,
+                           days, items.name, amount, measure, base_amount, base_measure
+                    FROM stock_documents d JOIN stock_lines l ON l.document_id = d.id
+                    JOIN items ON items.id = l.item_id JOIN units ON units.id = unit_id
+                    JOIN assignment_types ON assignment_types.id = assignment_id
+                    WHERE d.kind = 'issue' AND operation_date BETWEEN ? AND ?
+                    ORDER BY operation_date, d.id, l.id
+                """, (start, end)).fetchall()
+                rows = [row for row in rows if needle in row[2].casefold() or needle in row[6].casefold()]
+                if index == 2:
+                    grouped = defaultdict(lambda: defaultdict(Decimal))
+                    columns = sorted({(row[6], row[10]) for row in rows})
+                    for row in rows:
+                        grouped[row[2]][row[6], row[10]] += Decimal(row[9])
+                    headers = ("الوحدة", *(f"{name} ({measure})" for name, measure in columns))
+                    rows = [(unit, *(grouped[unit][column] for column in columns)) for unit in sorted(grouped)]
+                else:
+                    rows = [row[:9] for row in rows]
+            else:
+                rows = db.execute("""
+                    SELECT d.id, operation_date, warehouses.name, beneficiaries, items.name, amount, measure
+                    FROM internal_documents d JOIN internal_lines l ON d.id = document_id
+                    JOIN warehouses ON warehouses.id = warehouse_id JOIN items ON items.id = item_id
+                    WHERE kind = 'consumption' AND operation_date BETWEEN ? AND ?
+                    ORDER BY operation_date, d.id, l.id
+                """, (start, end)).fetchall()
+                rows = [row for row in rows if needle in row[4].casefold()]
+        return f"{title} | {start} — {end}", headers, rows
+
+    def refresh(self):
+        from account_view import show_error
+        try:
+            title, headers, rows = self.read_rows()
+        except (ValueError, PermissionError) as error:
+            show_error(self, error)
+            return
+        self.summary.setText(f"{title} | عدد الصفوف {len(rows)}")
+        self.table.setRowCount(len(rows))
+        self.table.setColumnCount(len(headers))
+        self.table.setHorizontalHeaderLabels(headers)
+        for index, row in enumerate(rows):
+            for column, value in enumerate(row):
+                self.table.setItem(index, column, QTableWidgetItem("" if value is None else str(value)))
+
+    def save_excel(self):
+        from openpyxl import Workbook
+        from account_view import show_error
+
+        try:
+            title, headers, rows = self.read_rows()
+            filename, _ = QFileDialog.getSaveFileName(self, "حفظ Excel", "report.xlsx", "Excel (*.xlsx)")
+            if not filename:
+                return
+            book = Workbook()
+            sheet = book.active
+            sheet.sheet_view.rightToLeft = True
+            sheet.append([title])
+            sheet.append(headers)
+            for index, row in enumerate(rows, 3):
+                for column, value in enumerate(row, 1):
+                    cell = sheet.cell(index, column, value)
+                    if isinstance(value, str):
+                        cell.data_type = "s"
+            book.save(filename if filename.lower().endswith(".xlsx") else filename + ".xlsx")
+        except (OSError, ValueError, PermissionError) as error:
+            show_error(self, error)
+
+    def print_report(self, pdf):
+        from account_view import show_error
+        try:
+            title, headers, rows = self.read_rows()
+        except (ValueError, PermissionError) as error:
+            show_error(self, error)
+            return
+        printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+        printer.setPageOrientation(QPageLayout.Orientation.Landscape)
+        if pdf:
+            filename, _ = QFileDialog.getSaveFileName(self, "حفظ PDF", "report.pdf", "PDF (*.pdf)")
+            if not filename:
+                return
+            printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
+            printer.setOutputFileName(filename if filename.lower().endswith(".pdf") else filename + ".pdf")
+        elif not QPrintDialog(printer, self).exec():
+            return
+        document = QTextDocument()
+        heading = "".join(f"<th>{escape(str(cell))}</th>" for cell in headers)
+        body = "".join("<tr>" + "".join(f"<td>{escape(str(cell if cell is not None else ''))}</td>"
+                                       for cell in row) + "</tr>" for row in rows)
+        document.setHtml(f'<div dir="rtl"><h2>{escape(title)}</h2><table border="1" cellspacing="0" '
+                         f'cellpadding="3" width="100%"><tr>{heading}</tr>{body}</table></div>')
+        document.print_(printer)
