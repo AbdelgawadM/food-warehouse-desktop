@@ -14,6 +14,8 @@ from account_view import AccountView, LoginDialog
 from accounts import Accounts
 from catalog import Catalog
 from catalog_view import CatalogView
+from inventory import Inventory
+from inventory_view import IssueHistory, IssueView, ReceiptView
 from storage import WarehouseDirectory
 
 
@@ -73,12 +75,18 @@ def main() -> int:
         if not login.exec():
             return 0
         session = login.session
+        catalog = Catalog(database_path)
+        inventory = Inventory(accounts)
         window = QTabWidget()
         window.setWindowTitle("نظام إدارة المستودعات الغذائية")
         window.resize(820, 680)
         if session.role == "admin":
             window.addTab(WarehouseWindow(directory), "المستودعات")
-            window.addTab(CatalogView(Catalog(database_path)), "الأصناف والتعيين")
+            window.addTab(CatalogView(catalog), "الأصناف والتعيين")
+        if session.role in ("admin", "manager"):
+            window.addTab(ReceiptView(inventory, session), "الوارد")
+        window.addTab(IssueView(inventory, session), "الصرف")
+        window.addTab(IssueHistory(inventory, session), "سجل الصرف")
         window.addTab(AccountView(accounts, session), "الحساب")
     except (OSError, sqlite3.Error):
         QMessageBox.critical(None, "المستودعات", "تعذّر فتح قاعدة بيانات التطبيق.")
