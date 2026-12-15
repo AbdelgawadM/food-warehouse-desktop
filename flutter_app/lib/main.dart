@@ -4,6 +4,7 @@ import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'catalog_screen.dart';
 import 'warehouse_store.dart';
 
 Future<void> main() async {
@@ -123,7 +124,18 @@ class _WarehouseScreenState extends State<WarehouseScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('إدارة المستودعات الغذائية')),
+      appBar: AppBar(
+        title: const Text('إدارة المستودعات الغذائية'),
+        actions: [
+          if (_store case final store?)
+            TextButton(
+              onPressed: _busy ? null : () => Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => CatalogScreen(store: store.catalog)),
+              ),
+              child: const Text('الأصناف والتعيين'),
+            ),
+        ],
+      ),
       body: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 820),

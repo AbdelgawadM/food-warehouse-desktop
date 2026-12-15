@@ -1,5 +1,7 @@
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'catalog_store.dart';
+
 class Warehouse {
   const Warehouse(this.id, this.name);
 
@@ -12,6 +14,8 @@ class WarehouseStore {
 
   final Database _database;
 
+  late final catalog = CatalogStore(_database);
+
   static Future<WarehouseStore> open(String path) async {
     final database = await databaseFactoryFfi.openDatabase(path);
     try {
@@ -22,7 +26,9 @@ class WarehouseStore {
           name TEXT NOT NULL UNIQUE CHECK (length(trim(name)) > 0)
         )
       ''');
-      return WarehouseStore(database);
+      final store = WarehouseStore(database);
+      await store.catalog.initialize();
+      return store;
     } catch (_) {
       await database.close();
       rethrow;
