@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'catalog_store.dart';
@@ -50,6 +51,7 @@ Future<Map<String,String>?> editDialog(BuildContext context,String title,List<Fi
       for(final f in fields)Padding(padding:const EdgeInsets.only(bottom:12),child:f.choices==null
         ?TextFormField(initialValue:entries[f.key],obscureText:f.secret,decoration:InputDecoration(labelText:f.label),
           onChanged:(v)=>entries[f.key]=v, validator:(v)=>f.required && (v??'').trim().isEmpty?'الحقل مطلوب':null)
+        // ignore: deprecated_member_use
         :DropdownButtonFormField<String>(value:f.choices!.containsKey(entries[f.key])?entries[f.key]:null,
           isExpanded:true,decoration:InputDecoration(labelText:f.label),
           items:[for(final c in f.choices!.entries)DropdownMenuItem(value:c.key,child:Text(c.value,overflow:TextOverflow.ellipsis))],
@@ -212,10 +214,12 @@ class _MovementPageState extends State<MovementPage>{
         ]);
         return PageBody(title:Operations.kinds[k]!,children:[
           if(ws.isEmpty||items.isEmpty||k=='receipt'&&types.isEmpty)const Text('أكمل تعريف المستودعات والأصناف وأنواع التعيين أولاً.'),
+          // ignore: deprecated_member_use
           DropdownButtonFormField<String>(value:selectedWarehouse.isEmpty?null:selectedWarehouse,decoration:const InputDecoration(labelText:'المستودع'),
             items:[for(final e in ws.entries)DropdownMenuItem(value:e.key,child:Text(e.value))],onChanged:(v)=>setState(()=>warehouse=v)),
           const SizedBox(height:12),
           if(k=='receipt')...[
+            // ignore: deprecated_member_use
             DropdownButtonFormField<String>(value:selectedAssignment.isEmpty?null:selectedAssignment,decoration:const InputDecoration(labelText:'نوع التعيين'),
               items:[for(final e in types.entries)DropdownMenuItem(value:e.key,child:Text(e.value))],onChanged:(v)=>setState(()=>assignment=v)),
             const SizedBox(height:12),TextField(controller:document,decoration:const InputDecoration(labelText:'رقم مستند الاستلام')),
@@ -275,9 +279,11 @@ class _IssuePageState extends State<IssuePage>{
       String stamp()=>'$u:$t:${people.text}:${days.text}:${day.text}';
       void clear()=>setState((){quote=[];signature=null;});
       return PageBody(title:'صرف التعيين',children:[
-        if(us.isEmpty||as.isEmpty)const Text('لا توجد وحدة أو تعيين مفعّل متاح لهذا الحساب.'),
+        if(us.isEmpty||types.isEmpty)const Text('لا توجد وحدة أو تعيين مفعّل متاح لهذا الحساب.'),
+        // ignore: deprecated_member_use
         DropdownButtonFormField<String>(value:u.isEmpty?null:u,decoration:const InputDecoration(labelText:'الوحدة'),items:[for(final e in us.entries)DropdownMenuItem(value:e.key,child:Text(e.value))],onChanged:a.unitUser?null:(v){unit=v;clear();}),
         const SizedBox(height:12),
+        // ignore: deprecated_member_use
         DropdownButtonFormField<String>(value:t.isEmpty?null:t,decoration:const InputDecoration(labelText:'نوع التعيين'),items:[for(final e in types.entries)DropdownMenuItem(value:e.key,child:Text(e.value))],onChanged:(v){assignment=v;clear();}),
         const SizedBox(height:12),
         Row(children:[Expanded(child:TextField(controller:people,onChanged:(_)=>clear(),decoration:const InputDecoration(labelText:'عدد الأفراد'))),
@@ -339,8 +345,8 @@ class BalancesPage extends StatelessWidget{
       if(actor.admin)FilledButton.icon(onPressed:threshold,icon:const Icon(Icons.tune),label:const Text('حد إعادة الطلب')),
       OutlinedButton.icon(onPressed:refresh,icon:const Icon(Icons.refresh),label:const Text('تحديث')),
     ],children:[
-      DataGrid(headers:const ['المستودع','الصنف','التعيينات','الوحدة','إجمالي الإضافة','إجمالي الخصم','الرصيد','منتهي الصلاحية','الحد','الحالة'],
-        rows:[for(final r in d.balances)[value(r['warehouse']),value(r['item']),value(r['assignments']),value(r['measure']),qty(r['incoming']),qty(r['outgoing']),qty(r['balance']),qty(r['expired']),qty(r['threshold']),balanceStatus(r)]],
+      DataGrid(headers:const ['المستودع','الصنف','التعيينات','الوحدة','الوارد','صرف الوحدات','إجمالي الإضافة','إجمالي الخصم','الرصيد','منتهي الصلاحية','الحد','الحالة'],
+        rows:[for(final r in d.balances)[value(r['warehouse']),value(r['item']),value(r['assignments']),value(r['measure']),qty(r['received']),qty(r['issued']),qty(r['incoming']),qty(r['outgoing']),qty(r['balance']),qty(r['expired']),qty(r['threshold']),balanceStatus(r)]],
         onTap:(i)=>details(d.balances[i])),
       const SizedBox(height:16),Text('الصلاحية خلال 30 يومًا أو منتهية',style:Theme.of(ctx).textTheme.titleLarge),
       DataGrid(headers:const ['المستودع','الصنف','الصلاحية','الكمية المتبقية','الوحدة'],rows:[for(final r in d.expiry)[value(r['warehouse']),value(r['item']),value(r['expiry']),qty(r['remaining']),value(r['measure'])]]),
@@ -361,6 +367,9 @@ class DashboardPage extends StatelessWidget{
     final low=d.balances.where((r)=>balanceStatus(r)=='قرب النفاد').length;
     final empty=d.balances.where((r)=>balanceStatus(r)=='نفد').length;
     final totals=<String,int>{};
+    final consumed=<String,int>{};
+    final ranked=List<RowData>.of(d.balances)..sort((a,b)=>(b['consumed'] as int).compareTo(a['consumed'] as int));
+    for(final r in ranked){final measure=value(r['measure']);consumed[measure]=(consumed[measure]??0)+(r['consumed'] as int);}
     for(final r in d.balances){final unit=value(r['measure']);totals[unit]=(totals[unit]??0)+(r['balance'] as int);}
     Widget metric(String label,String count,IconData icon)=>SizedBox(width:190,child:Card(child:Padding(padding:const EdgeInsets.all(16),child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
       Icon(icon,color:Theme.of(ctx).colorScheme.primary),const SizedBox(height:10),Text(count,style:Theme.of(ctx).textTheme.headlineSmall),Text(label),
@@ -387,6 +396,17 @@ class DashboardPage extends StatelessWidget{
         const SizedBox(height:8),Text('إضافة: ${qty(r['incoming'])}'),LinearProgressIndicator(value:(r['incoming'] as int)/math.max(1,math.max(r['incoming'] as int,r['outgoing'] as int))),
         const SizedBox(height:7),Text('خصم: ${qty(r['outgoing'])}'),LinearProgressIndicator(value:(r['outgoing'] as int)/math.max(1,math.max(r['incoming'] as int,r['outgoing'] as int)),color:Colors.orange),
       ]))),
+      const SizedBox(height:20),Text('الأصناف الأكثر استهلاكاً ونسبها حسب وحدة القياس',style:Theme.of(ctx).textTheme.titleLarge),
+      for(final measure in consumed.keys)
+        Card(child:Padding(padding:const EdgeInsets.all(12),child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+          Text('الاستهلاك بوحدة $measure'),
+          for(final r in ranked.where((r)=>r['measure']==measure && (r['consumed'] as int)>0).take(10))...[
+            Text('${r['item']} · ${r['warehouse']} · ${qty(r['consumed'])} (${((r['consumed'] as int)*100/math.max(1,consumed[measure]!)).toStringAsFixed(1)}%)'),
+            LinearProgressIndicator(value:(r['consumed'] as int)/math.max(1,consumed[measure]!)),
+            const SizedBox(height:8),
+          ],
+          if(consumed[measure]==0)const Text('لا يوجد استهلاك مسجل'),
+        ]))),
       const SizedBox(height:20),Text('أحدث العمليات',style:Theme.of(ctx).textTheme.titleLarge),
       DataGrid(headers:const ['الرقم','التاريخ','الحركة','المستودع','المنفذ'],rows:[for(final r in d.history.take(10))[value(r['id']),value(r['day']),Operations.kinds[r['kind']]??value(r['kind']),value(r['warehouse']),value(r['actor'])]]),
     ]);

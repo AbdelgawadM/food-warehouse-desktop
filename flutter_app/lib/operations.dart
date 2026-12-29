@@ -430,11 +430,14 @@ class Operations {
     ), balances AS (
       SELECT o.warehouse_id,l.item_id,SUM(l.quantity) balance,
         SUM(CASE WHEN l.quantity>0 THEN l.quantity ELSE 0 END) incoming,
-        SUM(CASE WHEN l.quantity<0 THEN -l.quantity ELSE 0 END) outgoing
+        SUM(CASE WHEN l.quantity<0 THEN -l.quantity ELSE 0 END) outgoing,
+        SUM(CASE WHEN o.kind='receipt' THEN l.quantity ELSE 0 END) received,
+        SUM(CASE WHEN o.kind='issue' THEN -l.quantity ELSE 0 END) issued,
+        SUM(CASE WHEN o.kind IN ('issue','internal','production') AND l.quantity<0 THEN -l.quantity ELSE 0 END) consumed
       FROM stock_lines l JOIN stock_operations o ON o.id=l.operation_id GROUP BY o.warehouse_id,l.item_id
     )
     SELECT k.*,w.name warehouse,i.name item,(SELECT GROUP_CONCAT(a.name,'، ') FROM assignment_items ai JOIN assignment_types a ON a.id=ai.assignment_id WHERE ai.item_id=k.item_id) assignments,COALESCE(b.balance,0) balance,
-      COALESCE(b.incoming,0) incoming,COALESCE(b.outgoing,0) outgoing,COALESCE(th.quantity,0) threshold,
+      COALESCE(b.incoming,0) incoming,COALESCE(b.outgoing,0) outgoing,COALESCE(b.received,0) received,COALESCE(b.issued,0) issued,COALESCE(b.consumed,0) consumed,COALESCE(th.quantity,0) threshold,
       COALESCE((SELECT SUM(remaining) FROM stock_lots x WHERE x.warehouse_id=k.warehouse_id AND x.item_id=k.item_id AND x.expiry<?),0) expired
     FROM keys k JOIN warehouses w ON w.id=k.warehouse_id JOIN items i ON i.id=k.item_id
       LEFT JOIN balances b ON b.warehouse_id=k.warehouse_id AND b.item_id=k.item_id

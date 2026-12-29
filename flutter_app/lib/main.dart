@@ -1,3 +1,4 @@
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:path/path.dart' as path;
@@ -27,6 +28,7 @@ class WarehouseApp extends StatelessWidget {
     title:'إدارة المستودعات الغذائية',
     locale:const Locale('ar'),
     supportedLocales:const [Locale('ar')],
+    // ignore: deprecated_member_use
     localizationsDelegates:GlobalMaterialLocalizations.delegates,
     theme:ThemeData(
       colorSchemeSeed:const Color(0xff176a59),useMaterial3:true,
