@@ -2,11 +2,14 @@ import 'package:flutter/material.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'catalog_store.dart';
+import 'operations.dart';
 
 class CatalogScreen extends StatefulWidget {
-  const CatalogScreen({super.key, required this.store});
+  const CatalogScreen({super.key, required this.store, required this.operations, required this.actor});
 
   final CatalogStore store;
+  final Operations operations;
+  final Account actor;
 
   @override
   State<CatalogScreen> createState() => _CatalogScreenState();
@@ -110,7 +113,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
       ),
     );
     if (mounted && name != null) {
-      await _run(() => widget.store.saveName(name, assignment: assignment, id: current?.id, active: active));
+      await _run(() => widget.operations.saveCatalogName(widget.actor, name, assignment: assignment, id: current?.id, active: active));
     }
   }
 
@@ -132,6 +135,15 @@ class _CatalogScreenState extends State<CatalogScreen> {
               FilledButton(onPressed: _busy ? null : () => _editName(true), child: const Text('إضافة تعيين')),
               OutlinedButton(onPressed: _busy || selected == null ? null : () => _editName(true, selected),
                   child: const Text('تعديل التعيين')),
+              OutlinedButton(onPressed: _busy || selected == null ? null : () async {
+                final yes = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+                  title: const Text('حذف التعيين؟'),
+                  content: const Text('التعيين الذي يحتوي سجل عمليات أو تعديلات لا يُحذف؛ يمكن إيقافه.'),
+                  actions: [TextButton(onPressed: () => Navigator.pop(ctx,false), child: const Text('إلغاء')),
+                    FilledButton(onPressed: () => Navigator.pop(ctx,true), child: const Text('حذف'))],
+                ));
+                if (yes == true && mounted) await _run(() => widget.operations.deleteAssignment(widget.actor, selected.id));
+              }, child: const Text('حذف التعيين')),
               OutlinedButton(onPressed: _busy ? null : () => _editName(false), child: const Text('إضافة صنف')),
               OutlinedButton(onPressed: _busy || selectedItem == null ? null : () => _editName(false, selectedItem),
                   child: const Text('تعديل الصنف')),
@@ -165,7 +177,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
           ),
           FilledButton(
             onPressed: _busy || _assignment == null || _item == null ? null : () =>
-                _run(() => widget.store.savePortion(_assignment!, _item!, _amount.text, _measure)),
+                _run(() => widget.operations.saveCatalogPortion(widget.actor, _assignment!, _item!, _amount.text, _measure)),
             child: const Text('حفظ النصيب'),
           ),
           const Divider(),
@@ -180,3 +192,4 @@ class _CatalogScreenState extends State<CatalogScreen> {
     );
   }
 }
+

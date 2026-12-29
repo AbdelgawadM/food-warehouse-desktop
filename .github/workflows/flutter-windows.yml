@@ -1,0 +1,28 @@
+name: Flutter Windows verification
+on:
+  push:
+    branches: [flutter-desktop]
+    paths:
+      - 'flutter_app/**'
+      - '.github/workflows/flutter-windows.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: flutter_app
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - run: flutter pub get
+      - run: flutter analyze
+      - run: flutter test
+      - run: flutter build windows --release

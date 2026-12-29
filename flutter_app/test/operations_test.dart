@@ -44,7 +44,7 @@ void main(){
     final quote=await ops.quote(unit,a,10,1);
     Future<int> issue()=>ops.issue(unit,unit:unit.unit!,assignment:a,people:10,days:1,day:today,reviewed:quote);
     await expectLater(issue(),throwsFormatException);
-    expect((await ops.balances(admin)).single['balance'],1000*Quantity.scale);
+    expect((await ops.balances(admin)).singleWhere((r)=>r['warehouse_id']==w&&r['item_id']==rice)['balance'],1000*Quantity.scale);
     expect(await ops.history(unit),isEmpty);
     await receive(sugar,'500');
     final id=await issue();

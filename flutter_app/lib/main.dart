@@ -3,16 +3,16 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
-
 import 'catalog_screen.dart';
+import 'operations.dart';
 import 'warehouse_store.dart';
+import 'workspace_screens.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   sqfliteFfiInit();
   runApp(WarehouseApp(openStore: openStore));
 }
-
 Future<WarehouseStore> openStore() async {
   final directory = await getApplicationSupportDirectory();
   await directory.create(recursive: true);
@@ -21,194 +21,149 @@ Future<WarehouseStore> openStore() async {
 
 class WarehouseApp extends StatelessWidget {
   const WarehouseApp({super.key, required this.openStore});
-
   final Future<WarehouseStore> Function() openStore;
-
   @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'إدارة المستودعات الغذائية',
-      locale: const Locale('ar'),
-      supportedLocales: const [Locale('ar')],
-      localizationsDelegates: GlobalMaterialLocalizations.delegates,
-      theme: ThemeData(
-        colorSchemeSeed: const Color(0xFF26705B),
-        useMaterial3: true,
-      ),
-      home: WarehouseScreen(openStore: openStore),
-    );
+  Widget build(BuildContext context) => MaterialApp(
+    title:'إدارة المستودعات الغذائية',
+    locale:const Locale('ar'),
+    supportedLocales:const [Locale('ar')],
+    localizationsDelegates:GlobalMaterialLocalizations.delegates,
+    theme:ThemeData(
+      colorSchemeSeed:const Color(0xff176a59),useMaterial3:true,
+      scaffoldBackgroundColor:const Color(0xfff8faf9),
+      inputDecorationTheme:const InputDecorationTheme(border:OutlineInputBorder()),
+    ),
+    home:WorkspaceRoot(openStore:openStore),
+  );
+}
+
+class WorkspaceRoot extends StatefulWidget {
+  const WorkspaceRoot({super.key, required this.openStore});
+  final Future<WarehouseStore> Function() openStore;
+  @override
+  State<WorkspaceRoot> createState()=>_WorkspaceRootState();
+}
+class _WorkspaceRootState extends State<WorkspaceRoot>{
+  WarehouseStore? store;
+  Account? account;
+  bool setup=false,busy=true;
+  String? error;
+  @override
+  void initState(){super.initState();load();}
+  Future<void> load()async{
+    setState(()=>busy=true);
+    try{
+      final s=await widget.openStore();
+      if(!mounted){await s.close();return;}
+      store=s;
+      final first=await s.operations.needsSetup();
+      if(mounted)setState((){setup=first;error=null;});
+    }catch(e){if(mounted)setState(()=>error='تعذّر فتح قاعدة البيانات: $e');}
+    finally{if(mounted)setState(()=>busy=false);}
+  }
+  @override
+  void dispose(){store?.close();super.dispose();}
+  @override
+  Widget build(BuildContext context){
+    if(busy)return const Scaffold(body:Center(child:CircularProgressIndicator()));
+    if(error!=null)return Scaffold(body:Center(child:Column(mainAxisSize:MainAxisSize.min,children:[
+      Text(error!),FilledButton(onPressed:load,child:const Text('إعادة المحاولة')),
+    ])));
+    final s=store!;
+    if(account==null)return SignInScreen(store:s,setup:setup,onLogin:(a)=>setState((){account=a;setup=false;}));
+    return WorkspaceShell(store:s,actor:account!,onLogout:()=>setState(()=>account=null));
   }
 }
 
-class WarehouseScreen extends StatefulWidget {
-  const WarehouseScreen({super.key, required this.openStore});
-
-  final Future<WarehouseStore> Function() openStore;
-
-  @override
-  State<WarehouseScreen> createState() => _WarehouseScreenState();
+class SignInScreen extends StatefulWidget{
+  const SignInScreen({super.key,required this.store,required this.setup,required this.onLogin});
+  final WarehouseStore store;final bool setup;final ValueChanged<Account> onLogin;
+  @override State<SignInScreen> createState()=>_SignInScreenState();
 }
-
-class _WarehouseScreenState extends State<WarehouseScreen> {
-  final _name = TextEditingController();
-  WarehouseStore? _store;
-  List<Warehouse> _warehouses = [];
-  bool _busy = true;
-  String? _error;
-
-  @override
-  void initState() {
-    super.initState();
-    _load();
-  }
-
-  Future<void> _load() async {
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
-    try {
-      final store = _store ?? await widget.openStore();
-      if (!mounted) {
-        await store.close();
-        return;
+class _SignInScreenState extends State<SignInScreen>{
+  final user=TextEditingController(),password=TextEditingController(),confirm=TextEditingController();
+  bool busy=false,hide=true;String? error;
+  Future<void> submit()async{
+    if(busy)return;
+    setState((){busy=true;error=null;});
+    try{
+      final op=widget.store.operations;
+      if(widget.setup){
+        if(password.text!=confirm.text)throw const FormatException('كلمتا المرور غير متطابقتين');
+        await op.setup(user.text,password.text);
       }
-      _store = store;
-      final warehouses = await store.list();
-      if (mounted) setState(() => _warehouses = warehouses);
-    } catch (_) {
-      if (mounted) setState(() => _error = 'تعذّر قراءة قاعدة البيانات.');
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
+      final a=await op.authenticate(user.text,password.text);
+      if(mounted)widget.onLogin(a);
+    }catch(e){if(mounted)setState(()=>error=messageOf(e));}
+    finally{if(mounted)setState(()=>busy=false);}
   }
+  @override void dispose(){user.dispose();password.dispose();confirm.dispose();super.dispose();}
+  @override Widget build(BuildContext context)=>Scaffold(body:Center(child:SingleChildScrollView(
+    padding:const EdgeInsets.all(24),child:ConstrainedBox(constraints:const BoxConstraints(maxWidth:480),
+      child:Card(child:Padding(padding:const EdgeInsets.all(32),child:Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[
+        Icon(Icons.warehouse_outlined,size:58,color:Theme.of(context).colorScheme.primary),
+        const SizedBox(height:20),
+        Text(widget.setup?'إعداد مدير النظام':'تسجيل الدخول',style:Theme.of(context).textTheme.headlineSmall,textAlign:TextAlign.center),
+        const SizedBox(height:8),
+        Text(widget.setup?'يُنفَّذ هذا الإعداد بواسطة مسؤول الجهاز قبل تسليم البرنامج.':'إدارة المستودعات الغذائية',textAlign:TextAlign.center),
+        const SizedBox(height:24),
+        TextField(controller:user,enabled:!busy,decoration:const InputDecoration(labelText:'اسم المستخدم'),textInputAction:TextInputAction.next),
+        const SizedBox(height:14),
+        TextField(controller:password,enabled:!busy,obscureText:hide,decoration:InputDecoration(labelText:'كلمة المرور',suffixIcon:IconButton(onPressed:()=>setState(()=>hide=!hide),icon:Icon(hide?Icons.visibility:Icons.visibility_off))),onSubmitted:(_)=>submit()),
+        if(widget.setup)...[const SizedBox(height:14),TextField(controller:confirm,obscureText:hide,enabled:!busy,decoration:const InputDecoration(labelText:'تأكيد كلمة المرور'),onSubmitted:(_)=>submit())],
+        if(error!=null)...[const SizedBox(height:12),Text(error!,style:TextStyle(color:Theme.of(context).colorScheme.error))],
+        const SizedBox(height:20),
+        FilledButton(onPressed:busy?null:submit,child:Padding(padding:const EdgeInsets.all(12),child:Text(busy?'جارٍ التحقق...':widget.setup?'إعداد المدير':'دخول'))),
+      ]))),
+    ),
+  )));
+}
 
-  Future<void> _add() async {
-    final store = _store;
-    if (store == null || _busy) return;
-    if (_name.text.trim().isEmpty) {
-      setState(() => _error = 'أدخل اسم المستودع.');
-      return;
-    }
-
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
-    try {
-      final added = await store.add(_name.text);
-      final warehouses = await store.list();
-      if (!mounted) return;
-      setState(() {
-        _warehouses = warehouses;
-        if (added) {
-          _name.clear();
-        } else {
-          _error = 'اسم المستودع موجود بالفعل.';
-        }
-      });
-    } catch (_) {
-      if (mounted) setState(() => _error = 'تعذّر حفظ المستودع.');
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  @override
-  void dispose() {
-    _name.dispose();
-    _store?.close();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('إدارة المستودعات الغذائية'),
-        actions: [
-          if (_store case final store?)
-            TextButton(
-              onPressed: _busy ? null : () => Navigator.of(context).push(
-                MaterialPageRoute<void>(builder: (_) => CatalogScreen(store: store.catalog)),
-              ),
-              child: const Text('الأصناف والتعيين'),
-            ),
-        ],
-      ),
-      body: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 820),
-          child: Padding(
-            padding: const EdgeInsets.all(24),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  'المستودعات',
-                  style: Theme.of(context).textTheme.headlineSmall,
-                ),
-                const SizedBox(height: 16),
-                if (_store != null)
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _name,
-                          enabled: !_busy,
-                          decoration: const InputDecoration(
-                            labelText: 'اسم المستودع',
-                            border: OutlineInputBorder(),
-                          ),
-                          onSubmitted: (_) => _add(),
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      FilledButton(
-                        onPressed: _busy ? null : _add,
-                        child: const Text('إضافة مستودع'),
-                      ),
-                    ],
-                  ),
-                if (_error case final error?)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 12),
-                    child: Text(
-                      error,
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.error,
-                      ),
-                    ),
-                  ),
-                if (_busy) const LinearProgressIndicator(),
-                if (!_busy && _store == null)
-                  OutlinedButton(
-                    onPressed: _load,
-                    child: const Text('إعادة المحاولة'),
-                  ),
-                if (!_busy && _store != null && _warehouses.isEmpty)
-                  const Padding(
-                    padding: EdgeInsets.only(top: 24),
-                    child: Text('لا توجد مستودعات مسجلة.'),
-                  ),
-                Expanded(
-                  child: ListView.builder(
-                    itemCount: _warehouses.length,
-                    itemBuilder: (context, index) {
-                      final warehouse = _warehouses[index];
-                      return ListTile(
-                        key: ValueKey(warehouse.id),
-                        leading: const Icon(Icons.warehouse_outlined),
-                        title: Text(warehouse.name),
-                      );
-                    },
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
+class WorkspaceShell extends StatefulWidget{
+  const WorkspaceShell({super.key,required this.store,required this.actor,required this.onLogout});
+  final WarehouseStore store;final Account actor;final VoidCallback onLogout;
+  @override State<WorkspaceShell> createState()=>_WorkspaceShellState();
+}
+class _WorkspaceShellState extends State<WorkspaceShell>{
+  int page=0;
+  @override Widget build(BuildContext context){
+    final a=widget.actor,s=widget.store,o=s.operations;
+    final destinations=<({String title,IconData icon,Widget screen})>[
+      if(!a.unitUser)(title:'لوحة التحكم',icon:Icons.dashboard_outlined,screen:DashboardPage(ops:o,actor:a)),
+      if(a.admin)(title:'المستودعات',icon:Icons.warehouse_outlined,screen:WarehousePage(store:s,actor:a)),
+      if(a.admin)(title:'الأصناف والتعيين',icon:Icons.category_outlined,screen:CatalogScreen(store:s.catalog,operations:o,actor:a)),
+      if(a.admin)(title:'الوحدات والحسابات',icon:Icons.manage_accounts_outlined,screen:AccountsPage(store:s,actor:a)),
+      if(!a.unitUser)(title:'المخزون والتنبيهات',icon:Icons.inventory_2_outlined,screen:BalancesPage(ops:o,actor:a)),
+      if(!a.unitUser)(title:'التخزين',icon:Icons.move_to_inbox_outlined,screen:MovementPage(ops:o,actor:a,kind:'receipt')),
+      (title:'الصرف',icon:Icons.outbox_outlined,screen:IssuePage(ops:o,actor:a)),
+      if(a.admin)(title:'الإنتاج والتجهيز',icon:Icons.factory_outlined,screen:MovementPage(ops:o,actor:a,kind:'production')),
+      if(!a.unitUser)(title:'الاستهلاك الداخلي',icon:Icons.restaurant_outlined,screen:MovementPage(ops:o,actor:a,kind:'internal')),
+      if(a.admin)(title:'الأرصدة والتسويات',icon:Icons.balance_outlined,screen:AdjustmentsPage(ops:o,actor:a)),
+      (title:a.unitUser?'سجل صرف الوحدة':'التقارير وسجل الحركات',icon:Icons.assessment_outlined,screen:HistoryPage(ops:o,actor:a)),
+      if(!a.unitUser)(title:'استيراد Excel',icon:Icons.upload_file_outlined,screen:ImportPage(ops:o,actor:a)),
+      if(a.admin)(title:'سجل العمليات',icon:Icons.history_outlined,screen:AuditPage(ops:o,actor:a)),
+      if(a.admin)(title:'النسخ الاحتياطي',icon:Icons.backup_outlined,screen:BackupPage(store:s,actor:a,onLogout:widget.onLogout)),
+      (title:'الإعدادات',icon:Icons.settings_outlined,screen:PasswordPage(ops:o,actor:a,onLogout:widget.onLogout)),
+    ];
+    return Scaffold(appBar:AppBar(title:const Text('إدارة المستودعات الغذائية'),actions:[
+      Padding(padding:const EdgeInsets.symmetric(horizontal:16),child:Center(child:Text('${a.username} · ${roleLabel(a.role)}'))),
+      IconButton(tooltip:'تسجيل الخروج',onPressed:widget.onLogout,icon:const Icon(Icons.logout)),
+    ]),body:LayoutBuilder(builder:(context,constraints){
+      final narrow=constraints.maxWidth<850;
+      return Row(children:[
+        Container(width:narrow?70:225,color:Theme.of(context).colorScheme.surface,
+          child:ListView(padding:const EdgeInsets.all(8),children:[
+            for(var i=0;i<destinations.length;i++)Padding(padding:const EdgeInsets.only(bottom:3),child:Tooltip(message:destinations[i].title,
+              child:ListTile(contentPadding:narrow?EdgeInsets.zero:null,selected:i==page,selectedTileColor:Theme.of(context).colorScheme.secondaryContainer,
+                shape:RoundedRectangleBorder(borderRadius:BorderRadius.circular(10)),
+                leading:narrow?null:Icon(destinations[i].icon),
+                title:narrow?Center(child:Icon(destinations[i].icon)):Text(destinations[i].title),
+                onTap:()=>setState(()=>page=i)),
+            )),
+          ])),
+        const VerticalDivider(width:1),
+        Expanded(child:KeyedSubtree(key:ValueKey(page),child:destinations[page].screen)),
+      ]);
+    }));
   }
 }

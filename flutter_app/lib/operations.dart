@@ -194,11 +194,21 @@ class Operations {
   Future<void> saveCatalogPortion(Account actor,int assignment,int item,String raw,String measure) async {
     await importCatalogById(actor,assignment,item,raw,measure);
   }
+  Future<void> _ensureMeasure(DatabaseExecutor t,int item,String measure,{int? exceptAssignment}) async {
+    final base=Quantity.base(measure);
+    final rows=await t.rawQuery('SELECT measure FROM assignment_items WHERE item_id=? AND (? IS NULL OR assignment_id!=?)',[item,exceptAssignment,exceptAssignment]);
+    final lines=await t.query('stock_lines',columns:['measure'],where:'item_id=?',whereArgs:[item],limit:1);
+    final thresholds=await t.query('stock_thresholds',columns:['measure'],where:'item_id=?',whereArgs:[item]);
+    if(rows.any((r)=>Quantity.base(r['measure'] as String)!=base)||[...lines,...thresholds].any((r)=>r['measure']!=base)){
+      throw const FormatException('وحدة قياس الصنف يجب أن تكون من نفس النوع في جميع التعيينات والمستودعات');
+    }
+  }
   Future<void> importCatalogById(Account actor,int assignment,int item,String raw,String measure) async {
     final amount=CatalogStore.decimal(raw);
     Quantity.parse(amount,measure);
     await db.transaction((t) async {
       await _guard(t,actor,admin:true);
+      await _ensureMeasure(t,item,measure,exceptAssignment:assignment);
       final old=await t.query('assignment_items',where:'assignment_id=? AND item_id=?',whereArgs:[assignment,item]);
       if(old.isNotEmpty && old.single['amount']==amount && old.single['measure']==measure)return;
       if(old.isNotEmpty){
@@ -299,6 +309,7 @@ class Operations {
     final itemRow=(await t.query('items',where:'id=?',whereArgs:[item])).single;
     final historical=await t.rawQuery('SELECT DISTINCT measure FROM stock_lines WHERE item_id=?',[item]);
     final threshold=await t.query('stock_thresholds',where:'item_id=?',whereArgs:[item]);
+    await _ensureMeasure(t,item,measure);
     if(historical.any((r)=>r['measure']!=measure)||threshold.any((r)=>r['measure']!=measure)){
       throw FormatException('وحدة قياس غير متوافقة للصنف ${itemRow['name']}');
     }
@@ -399,6 +410,7 @@ class Operations {
     await db.transaction((t) async {
       await _guard(t,actor,admin:true,warehouse:warehouse);
       final base=Quantity.base(measure);
+      await _ensureMeasure(t,item,measure);
       final old=await t.query('stock_lines',columns:['measure'],where:'item_id=?',whereArgs:[item],limit:1);
       if(old.isNotEmpty && old.single['measure']!=base)throw const FormatException('وحدة قياس غير متوافقة');
       await t.insert('stock_thresholds',{'warehouse_id':warehouse,'item_id':item,
@@ -411,13 +423,17 @@ class Operations {
     return db.rawQuery('''WITH keys AS (
       SELECT o.warehouse_id,l.item_id,l.measure FROM stock_lines l JOIN stock_operations o ON o.id=l.operation_id
       UNION SELECT warehouse_id,item_id,measure FROM stock_thresholds
+      UNION SELECT w.id,ai.item_id,CASE ai.measure WHEN 'كيلوجرام' THEN 'جرام' WHEN 'لتر' THEN 'ملليلتر' ELSE ai.measure END
+      FROM warehouses w CROSS JOIN assignment_items ai
+      WHERE NOT EXISTS(SELECT 1 FROM stock_lines l JOIN stock_operations o ON o.id=l.operation_id WHERE o.warehouse_id=w.id AND l.item_id=ai.item_id)
+        AND NOT EXISTS(SELECT 1 FROM stock_thresholds th WHERE th.warehouse_id=w.id AND th.item_id=ai.item_id)
     ), balances AS (
       SELECT o.warehouse_id,l.item_id,SUM(l.quantity) balance,
         SUM(CASE WHEN l.quantity>0 THEN l.quantity ELSE 0 END) incoming,
         SUM(CASE WHEN l.quantity<0 THEN -l.quantity ELSE 0 END) outgoing
       FROM stock_lines l JOIN stock_operations o ON o.id=l.operation_id GROUP BY o.warehouse_id,l.item_id
     )
-    SELECT k.*,w.name warehouse,i.name item,COALESCE(b.balance,0) balance,
+    SELECT k.*,w.name warehouse,i.name item,(SELECT GROUP_CONCAT(a.name,'، ') FROM assignment_items ai JOIN assignment_types a ON a.id=ai.assignment_id WHERE ai.item_id=k.item_id) assignments,COALESCE(b.balance,0) balance,
       COALESCE(b.incoming,0) incoming,COALESCE(b.outgoing,0) outgoing,COALESCE(th.quantity,0) threshold,
       COALESCE((SELECT SUM(remaining) FROM stock_lots x WHERE x.warehouse_id=k.warehouse_id AND x.item_id=k.item_id AND x.expiry<?),0) expired
     FROM keys k JOIN warehouses w ON w.id=k.warehouse_id JOIN items i ON i.id=k.item_id
@@ -443,13 +459,13 @@ class Operations {
         AND (?='' OR o.day>=?) AND (?='' OR o.day<=?) AND (?='' OR o.kind=?)
         AND (?='' OR COALESCE(o.unit_name,'') LIKE ? OR w.name LIKE ? OR EXISTS(
           SELECT 1 FROM stock_lines l WHERE l.operation_id=o.id AND l.item_name LIKE ?))
-      ORDER BY o.day DESC,o.id DESC''',[a.admin?null:a.warehouse,a.admin?null:a.warehouse,a.unitUser?a.unit:null,a.unitUser?a.unit:null,
+      ORDER BY o.day DESC,o.id DESC''',[a.admin||a.unitUser?null:a.warehouse,a.admin||a.unitUser?null:a.warehouse,a.unitUser?a.unit:null,a.unitUser?a.unit:null,
         from,from,to,to,kind,kind,search,'%$search%','%$search%','%$search%']);
   }
   Future<List<RowData>> details(Account actor,int id) async {
     final a=await _guard(db,actor,unitAllowed:true);
     final h=await _header(db,id);
-    if(!a.admin && h['warehouse_id']!=a.warehouse || a.unitUser && (h['unit_id']!=a.unit||h['kind']!='issue')) {
+    if(a.manager && h['warehouse_id']!=a.warehouse || a.unitUser && (h['unit_id']!=a.unit||h['kind']!='issue')) {
       throw const FormatException('لا توجد صلاحية لعرض العملية');
     }
     return db.query('stock_lines',where:'operation_id=?',whereArgs:[id],orderBy:'id');
@@ -491,9 +507,12 @@ class Operations {
   Future<void> importReceipts(Account actor,List<ReceiptImport> rows) async {
     if(rows.isEmpty) throw const FormatException('الملف لا يحتوي بيانات');
     await db.transaction((t) async {
-      for(final r in rows){
-        await _move(t,actor,kind:'receipt',warehouse:r.warehouse,day:r.day,lines:[r.line],
-          assignment:r.assignment,document:r.document,supplier:r.supplier,notes:r.notes);
+      for(var i=0;i<rows.length;i++){
+        final r=rows[i];
+        try{
+          await _move(t,actor,kind:'receipt',warehouse:r.warehouse,day:r.day,lines:[r.line],
+            assignment:r.assignment,document:r.document,supplier:r.supplier,notes:r.notes);
+        }catch(e){throw FormatException('صف البيانات ${i+1}: $e');}
       }
       await audit(t,actor.id,'excel','استيراد ${rows.length} صف وارد');
     });
@@ -512,6 +531,7 @@ class Operations {
         }
         final a=await lookup('assignment_types',r.assignment);
         final i=await lookup('items',r.item);
+        await _ensureMeasure(t,i,r.measure,exceptAssignment:a);
         final old=await t.query('assignment_items',where:'assignment_id=? AND item_id=?',whereArgs:[a,i]);
         if(old.isNotEmpty && (old.single['amount']!=amount || old.single['measure']!=r.measure)){
           await t.insert('portion_history',{'assignment_id':a,'item_id':i,'old_amount':old.single['amount'],

@@ -1,0 +1,594 @@
+import 'dart:math' as math;
+import 'package:flutter/material.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'catalog_store.dart';
+import 'operations.dart';
+import 'warehouse_store.dart';
+import 'file_services.dart';
+
+String roleLabel(String role)=>switch(role){'admin'=>'مدير النظام','manager'=>'مسؤول المستودع',_=>'مستخدم الوحدة'};
+String messageOf(Object e)=>e is FormatException?e.message:e is DatabaseException && e.isUniqueConstraintError()?'البيانات موجودة بالفعل': 'تعذّر تنفيذ العملية: $e';
+String value(Object? x)=>x?.toString()??'—';
+String qty(Object? x)=>Quantity.show((x as num?)?.toInt()??0);
+Map<String,String> options(List<RowData> rows,{String label='name'})=>{for(final r in rows)'${r['id']}':value(r[label])};
+String first(Map<String,String> values)=>values.keys.firstOrNull??'';
+int number(String? value)=>int.tryParse(value??'')??0;
+
+Future<bool> confirm(BuildContext context,String message)async=>await showDialog<bool>(context:context,builder:(ctx)=>AlertDialog(
+  title:const Text('تأكيد العملية'),content:Text(message),actions:[
+    TextButton(onPressed:()=>Navigator.pop(ctx,false),child:const Text('إلغاء')),
+    FilledButton(onPressed:()=>Navigator.pop(ctx,true),child:const Text('تأكيد')),
+  ]))??false;
+
+Future<void> apply(BuildContext context,Future<void> Function() action,[VoidCallback? refresh])async{
+  final messenger=ScaffoldMessenger.of(context);
+  // A modal busy route prevents duplicate approvals.
+  showDialog<void>(context:context,barrierDismissible:false,builder:(_)=>const PopScope(canPop:false,child:Center(child:Card(child:Padding(padding:EdgeInsets.all(24),child:CircularProgressIndicator())))));
+  final navigator=Navigator.of(context,rootNavigator:true);
+  String result='تم الحفظ';
+  var success=false;
+  try{await action();success=true;}catch(e){result=messageOf(e);}
+  if(navigator.mounted)navigator.pop();
+  if(context.mounted){
+    messenger.showSnackBar(SnackBar(content:Text(result)));
+    if(success)refresh?.call();
+  }
+}
+
+class FieldSpec{
+  const FieldSpec(this.key,this.label,{this.initial='',this.choices,this.secret=false,this.required=true});
+  final String key,label,initial;
+  final Map<String,String>? choices;
+  final bool secret,required;
+}
+Future<Map<String,String>?> editDialog(BuildContext context,String title,List<FieldSpec> fields,{String action='حفظ'})async{
+  final entries={for(final f in fields)f.key:f.choices!=null && !f.choices!.containsKey(f.initial)?first(f.choices!):f.initial};
+  final form=GlobalKey<FormState>();
+  return showDialog<Map<String,String>>(context:context,builder:(ctx)=>AlertDialog(
+    title:Text(title),
+    content:SizedBox(width:480,child:Form(key:form,child:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[
+      for(final f in fields)Padding(padding:const EdgeInsets.only(bottom:12),child:f.choices==null
+        ?TextFormField(initialValue:entries[f.key],obscureText:f.secret,decoration:InputDecoration(labelText:f.label),
+          onChanged:(v)=>entries[f.key]=v, validator:(v)=>f.required && (v??'').trim().isEmpty?'الحقل مطلوب':null)
+        :DropdownButtonFormField<String>(value:f.choices!.containsKey(entries[f.key])?entries[f.key]:null,
+          isExpanded:true,decoration:InputDecoration(labelText:f.label),
+          items:[for(final c in f.choices!.entries)DropdownMenuItem(value:c.key,child:Text(c.value,overflow:TextOverflow.ellipsis))],
+          onChanged:(v)=>entries[f.key]=v??'',validator:(v)=>f.required && (v??'').isEmpty?'اختر قيمة':null)),
+    ])))),
+    actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('إلغاء')),
+      FilledButton(onPressed:(){if(form.currentState!.validate())Navigator.pop(ctx,entries);},child:Text(action))],
+  ));
+}
+
+class Loaded<T> extends StatefulWidget{
+  const Loaded({super.key,required this.load,required this.builder});
+  final Future<T> Function() load;
+  final Widget Function(BuildContext,T,VoidCallback) builder;
+  @override State<Loaded<T>> createState()=>_LoadedState<T>();
+}
+class _LoadedState<T> extends State<Loaded<T>>{
+  late Future<T> future;
+  @override void initState(){super.initState();future=widget.load();}
+  @override void didUpdateWidget(covariant Loaded<T> oldWidget){super.didUpdateWidget(oldWidget);}
+  void refresh()=>setState(()=>future=widget.load());
+  @override Widget build(BuildContext context)=>FutureBuilder<T>(future:future,builder:(ctx,snapshot){
+    if(snapshot.connectionState!=ConnectionState.done)return const Center(child:CircularProgressIndicator());
+    if(snapshot.hasError)return Center(child:Column(mainAxisSize:MainAxisSize.min,children:[
+      Text(messageOf(snapshot.error!)),TextButton(onPressed:refresh,child:const Text('إعادة المحاولة')),
+    ]));
+    return widget.builder(ctx,snapshot.data as T,refresh);
+  });
+}
+class PageBody extends StatelessWidget{
+  const PageBody({super.key,required this.title,required this.children, this.actions=const[]});
+  final String title;final List<Widget> children,actions;
+  @override Widget build(BuildContext context)=>ListView(padding:const EdgeInsets.all(24),children:[
+    Wrap(alignment:WrapAlignment.spaceBetween,crossAxisAlignment:WrapCrossAlignment.center,spacing:12,runSpacing:12,
+      children:[Text(title,style:Theme.of(context).textTheme.headlineSmall),Wrap(spacing:8,runSpacing:8,children:actions)]),
+    const SizedBox(height:20),...children,
+  ]);
+}
+class DataGrid extends StatefulWidget{
+  const DataGrid({super.key,required this.headers,required this.rows,this.onTap,this.search=true});
+  final List<String> headers;final List<List<String>> rows;final ValueChanged<int>? onTap;final bool search;
+  @override State<DataGrid> createState()=>_DataGridState();
+}
+class _DataGridState extends State<DataGrid>{
+  String query='';int? sort;bool asc=true;int page=0;
+  static const pageSize=50;
+  @override Widget build(BuildContext context){
+    final indices=[for(var i=0;i<widget.rows.length;i++)if(widget.rows[i].any((v)=>v.toLowerCase().contains(query.toLowerCase())))i];
+    if(sort!=null && sort!<widget.headers.length){
+      indices.sort((a,b){final x=widget.rows[a][sort!],y=widget.rows[b][sort!];final xn=double.tryParse(x),yn=double.tryParse(y);
+        return (xn!=null&&yn!=null?xn.compareTo(yn):x.compareTo(y))*(asc?1:-1);});
+    }
+    final pages=math.max(1,(indices.length/pageSize).ceil());
+    final current=math.min(page,pages-1);
+    final visible=indices.skip(current*pageSize).take(pageSize);
+    return Card(child:Padding(padding:const EdgeInsets.all(12),child:Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[
+      if(widget.search)TextField(decoration:const InputDecoration(prefixIcon:Icon(Icons.search),labelText:'بحث في الجدول'),onChanged:(v)=>setState((){query=v;page=0;})),
+      if(indices.isEmpty)const Padding(padding:EdgeInsets.all(20),child:Text('لا توجد بيانات')),
+      if(indices.isNotEmpty)SingleChildScrollView(scrollDirection:Axis.horizontal,child:DataTable(
+        sortColumnIndex:sort,sortAscending:asc,showCheckboxColumn:false,
+        columns:[for(var i=0;i<widget.headers.length;i++)DataColumn(label:Text(widget.headers[i]),onSort:(index,direction)=>setState((){sort=index;asc=direction;page=0;}))],
+        rows:[for(final i in visible)DataRow(onSelectChanged:widget.onTap==null?null:(_)=>widget.onTap!(i),
+          cells:[for(final c in widget.rows[i])DataCell(Text(c))])],
+      )),
+      Row(children:[Text('${indices.length} سجل'),const Spacer(),if(pages>1)...[
+        IconButton(onPressed:current==0?null:()=>setState(()=>page=current-1),icon:const Icon(Icons.chevron_right),tooltip:'السابق'),
+        Text('${current+1} / $pages'),IconButton(onPressed:current+1==pages?null:()=>setState(()=>page=current+1),icon:const Icon(Icons.chevron_left),tooltip:'التالي'),
+      ]]),
+    ])));
+  }
+}
+
+class WarehousePage extends StatelessWidget{
+  const WarehousePage({super.key,required this.store,required this.actor});
+  final WarehouseStore store;final Account actor;
+  @override Widget build(BuildContext context)=>Loaded(load:()=>store.operations.warehouses(actor),builder:(ctx,rows,refresh)=>PageBody(
+    title:'المستودعات',actions:[FilledButton.icon(icon:const Icon(Icons.add),label:const Text('إضافة مستودع'),onPressed:()async{
+      final f=await editDialog(ctx,'مستودع جديد',[const FieldSpec('name','اسم المستودع')]);
+      if(f!=null&&ctx.mounted)await apply(ctx,()async{if(!await store.add(f['name']!,actor:actor))throw const FormatException('الاسم موجود بالفعل');},refresh);
+    })],children:[DataGrid(headers:const ['الرقم','اسم المستودع'],rows:[for(final r in rows)[value(r['id']),value(r['name'])]])],
+  ));
+}
+
+class AccountsPage extends StatelessWidget{
+  const AccountsPage({super.key,required this.store,required this.actor});
+  final WarehouseStore store;final Account actor;
+  @override Widget build(BuildContext context){
+    final o=store.operations;
+    return Loaded(load:()async=>(users:await o.users(actor),warehouses:await o.warehouses(actor)),builder:(ctx,data,refresh){
+      Future<void> edit([RowData? row])async{
+        String role=value(row?['role']);
+        if(row==null){
+          final f=await editDialog(ctx,'نوع الحساب',[const FieldSpec('role','الدور',choices:{'unit':'مستخدم الوحدة','manager':'مسؤول المستودع','admin':'مدير النظام'})],action:'التالي');
+          if(f==null||!ctx.mounted)return;role=f['role']!;
+        }
+        final w=options(data.warehouses);
+        final f=await editDialog(ctx,row==null?'إضافة حساب':'تعديل الحساب',[FieldSpec('username','اسم المستخدم',initial:row?['username']?.toString()??''),
+          FieldSpec('password',row==null?'كلمة المرور':'كلمة مرور جديدة (اختياري)',secret:true,required:row==null),
+          if(role!='admin')FieldSpec('warehouse','المستودع',initial:value(row?['warehouse_id']),choices:w),
+          if(role=='unit')...[
+            FieldSpec('unit','اسم الوحدة',initial:row?['unit_name']?.toString()??''),
+            FieldSpec('leader','اسم قائد الوحدة',initial:row?['leader']?.toString()??''),
+          ],
+          FieldSpec('active','حالة الحساب',initial:row?['active']==0?'0':'1',choices:const {'1':'مفعّل','0':'معطّل'}),
+        ]);
+        if(f==null||!ctx.mounted)return;
+        await apply(ctx,()=>o.saveAccount(actor,id:row?['id'] as int?,username:f['username']!,password:f['password']!,role:role,
+          warehouse:int.tryParse(f['warehouse']??''),unitName:f['unit']??'',leader:f['leader']??'',active:f['active']=='1'),refresh);
+      }
+      return PageBody(title:'الوحدات والحسابات',actions:[FilledButton.icon(onPressed:()=>edit(),icon:const Icon(Icons.person_add),label:const Text('إضافة حساب'))],children:[
+        const Text('الحسابات ينشئها مدير النظام فقط. اضغط على حساب لتعديل بياناته أو تعطيله.'),
+        const SizedBox(height:12),
+        DataGrid(headers:const ['اسم المستخدم','الدور','الوحدة','القائد','المستودع','الحالة'],rows:[
+          for(final r in data.users)[value(r['username']),roleLabel(value(r['role'])),value(r['unit_name']),value(r['leader']),
+            options(data.warehouses)[value(r['warehouse_id'])]??'—',r['active']==1?'مفعّل':'معطّل'],
+        ],onTap:(i)=>edit(data.users[i])),
+      ]);
+    });
+  }
+}
+
+class MovementPage extends StatefulWidget{
+  const MovementPage({super.key,required this.ops,required this.actor,required this.kind});
+  final Operations ops;final Account actor;final String kind;
+  @override State<MovementPage> createState()=>_MovementPageState();
+}
+class _MovementPageState extends State<MovementPage>{
+  final lines=<StockLine>[],outputs=<StockLine>[];
+  String? warehouse,assignment;
+  final day=TextEditingController(text:Operations.today()),document=TextEditingController(),supplier=TextEditingController(),notes=TextEditingController(),people=TextEditingController(text:'1');
+  @override void dispose(){for(final c in [day,document,supplier,notes,people]){c.dispose();}super.dispose();}
+  @override Widget build(BuildContext context){
+    final o=widget.ops,a=widget.actor,k=widget.kind;
+    final positive=['receipt','opening','adjustment_in'].contains(k);
+    return Loaded(key:ValueKey(k),load:()async=>(warehouses:await o.warehouses(a),items:await o.items(a),assignments:await o.assignments(a)),
+      builder:(ctx,data,refresh){
+        final ws=options(data.warehouses),items=options(data.items),types=options(data.assignments);
+        final selectedWarehouse=ws.containsKey(warehouse)?warehouse!:first(ws);
+        final selectedAssignment=types.containsKey(assignment)?assignment!:first(types);
+        Future<void> addLine(bool output)async{
+          final f=await editDialog(ctx,output?'إضافة منتج نهائي':'إضافة صنف',[
+            FieldSpec('item','الصنف',choices:items),const FieldSpec('amount','الكمية'),
+            FieldSpec('measure','وحدة القياس',choices:{for(final m in catalogMeasures)m:m}),
+            if(positive||output)const FieldSpec('expiry','تاريخ الصلاحية YYYY-MM-DD (اختياري)',required:false),
+            if(k=='production'&&!output)const FieldSpec('loss','الفاقد ضمن الكمية الخام',initial:'0'),
+          ],action:'إضافة');
+          if(f==null||!mounted)return;
+          try{
+            Quantity.parse(f['amount']!,f['measure']!);
+            if((f['expiry']??'').isNotEmpty)Operations.date(f['expiry']!);
+            if(f.containsKey('loss')&&f['loss']!='0')Quantity.parse(f['loss']!,f['measure']!);
+            setState(()=>(output?outputs:lines).add(StockLine(number(f['item']),f['amount']!,f['measure']!,expiry:f['expiry'],loss:f['loss']??'0')));
+          }catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(messageOf(e))));}
+        }
+        Widget listing(List<StockLine> source,bool output)=>Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[
+          for(var i=0;i<source.length;i++)Card(child:ListTile(title:Text(items['${source[i].item}']??'صنف'),
+            subtitle:Text('${source[i].amount} ${source[i].measure}${source[i].expiry?.isNotEmpty==true?' · صلاحية ${source[i].expiry}':''}${source[i].loss!='0'?' · فاقد ${source[i].loss}':''}'),
+            trailing:IconButton(tooltip:'حذف البند',icon:const Icon(Icons.delete_outline),onPressed:()=>setState(()=>source.removeAt(i))))),
+          Align(alignment:AlignmentDirectional.centerStart,child:OutlinedButton.icon(onPressed:items.isEmpty?null:()=>addLine(output),icon:const Icon(Icons.add),label:Text(output?'إضافة ناتج':'إضافة صنف'))),
+        ]);
+        return PageBody(title:Operations.kinds[k]!,children:[
+          if(ws.isEmpty||items.isEmpty||k=='receipt'&&types.isEmpty)const Text('أكمل تعريف المستودعات والأصناف وأنواع التعيين أولاً.'),
+          DropdownButtonFormField<String>(value:selectedWarehouse.isEmpty?null:selectedWarehouse,decoration:const InputDecoration(labelText:'المستودع'),
+            items:[for(final e in ws.entries)DropdownMenuItem(value:e.key,child:Text(e.value))],onChanged:(v)=>setState(()=>warehouse=v)),
+          const SizedBox(height:12),
+          if(k=='receipt')...[
+            DropdownButtonFormField<String>(value:selectedAssignment.isEmpty?null:selectedAssignment,decoration:const InputDecoration(labelText:'نوع التعيين'),
+              items:[for(final e in types.entries)DropdownMenuItem(value:e.key,child:Text(e.value))],onChanged:(v)=>setState(()=>assignment=v)),
+            const SizedBox(height:12),TextField(controller:document,decoration:const InputDecoration(labelText:'رقم مستند الاستلام')),
+            const SizedBox(height:12),TextField(controller:supplier,decoration:const InputDecoration(labelText:'المورد')),const SizedBox(height:12),
+          ],
+          if(k=='internal')...[TextField(controller:people,decoration:const InputDecoration(labelText:'عدد المستفيدين')),const SizedBox(height:12)],
+          TextField(controller:day,decoration:const InputDecoration(labelText:'التاريخ YYYY-MM-DD')),
+          const SizedBox(height:12),TextField(controller:notes,decoration:const InputDecoration(labelText:'ملاحظات / سبب التسوية')),
+          const SizedBox(height:18),Text(k=='production'?'المواد الخام':'الأصناف',style:Theme.of(ctx).textTheme.titleMedium),
+          listing(lines,false),
+          if(k=='production')...[const Divider(),Text('النواتج',style:Theme.of(ctx).textTheme.titleMedium),listing(outputs,true)],
+          const SizedBox(height:20),
+          FilledButton(onPressed:lines.isEmpty||selectedWarehouse.isEmpty||k=='production'&&outputs.isEmpty||k=='receipt'&&selectedAssignment.isEmpty?null:()async{
+            if(!await confirm(ctx,'اعتماد الحركة وتحديث المخزون؟')||!ctx.mounted)return;
+            await apply(ctx,()async{
+              await o.move(a,kind:k,warehouse:number(selectedWarehouse),day:day.text.trim(),lines:List.of(lines),outputs:List.of(outputs),
+                people:k=='internal'?number(people.text):null,assignment:k=='receipt'?number(selectedAssignment):null,
+                document:document.text,supplier:supplier.text,notes:notes.text);
+              if(mounted)setState((){lines.clear();outputs.clear();document.clear();supplier.clear();notes.clear();});
+            },refresh);
+          },child:const Text('اعتماد الحركة')),
+        ]);
+      });
+  }
+}
+
+class AdjustmentsPage extends StatefulWidget{
+  const AdjustmentsPage({super.key,required this.ops,required this.actor});
+  final Operations ops;final Account actor;
+  @override State<AdjustmentsPage> createState()=>_AdjustmentsPageState();
+}
+class _AdjustmentsPageState extends State<AdjustmentsPage>{
+  String kind='opening';
+  @override Widget build(BuildContext context)=>Column(children:[
+    Padding(padding:const EdgeInsets.all(12),child:Wrap(spacing:8,children:[
+      for(final k in ['opening','adjustment_in','adjustment_out'])ChoiceChip(label:Text(Operations.kinds[k]!),selected:kind==k,onSelected:(_)=>setState(()=>kind=k)),
+    ])),
+    Expanded(child:MovementPage(key:ValueKey(kind),ops:widget.ops,actor:widget.actor,kind:kind)),
+  ]);
+}
+
+class IssuePage extends StatefulWidget{
+  const IssuePage({super.key,required this.ops,required this.actor});
+  final Operations ops;final Account actor;
+  @override State<IssuePage> createState()=>_IssuePageState();
+}
+class _IssuePageState extends State<IssuePage>{
+  String? unit,assignment;
+  final people=TextEditingController(text:'1'),days=TextEditingController(text:'1'),day=TextEditingController(text:Operations.today());
+  List<RowData> quote=[];String? signature;
+  @override void dispose(){people.dispose();days.dispose();day.dispose();super.dispose();}
+  @override Widget build(BuildContext context){
+    final o=widget.ops,a=widget.actor;
+    return Loaded(load:()async=>(units:await o.units(a),assignments:await o.assignments(a)),builder:(ctx,data,refresh){
+      final us=options(data.units),types=options(data.assignments);
+      final u=us.containsKey(unit)?unit!:first(us),t=types.containsKey(assignment)?assignment!:first(types);
+      String stamp()=>'$u:$t:${people.text}:${days.text}:${day.text}';
+      void clear()=>setState((){quote=[];signature=null;});
+      return PageBody(title:'صرف التعيين',children:[
+        if(us.isEmpty||as.isEmpty)const Text('لا توجد وحدة أو تعيين مفعّل متاح لهذا الحساب.'),
+        DropdownButtonFormField<String>(value:u.isEmpty?null:u,decoration:const InputDecoration(labelText:'الوحدة'),items:[for(final e in us.entries)DropdownMenuItem(value:e.key,child:Text(e.value))],onChanged:a.unitUser?null:(v){unit=v;clear();}),
+        const SizedBox(height:12),
+        DropdownButtonFormField<String>(value:t.isEmpty?null:t,decoration:const InputDecoration(labelText:'نوع التعيين'),items:[for(final e in types.entries)DropdownMenuItem(value:e.key,child:Text(e.value))],onChanged:(v){assignment=v;clear();}),
+        const SizedBox(height:12),
+        Row(children:[Expanded(child:TextField(controller:people,onChanged:(_)=>clear(),decoration:const InputDecoration(labelText:'عدد الأفراد'))),
+          const SizedBox(width:12),Expanded(child:TextField(controller:days,onChanged:(_)=>clear(),decoration:const InputDecoration(labelText:'عدد الأيام')))]),
+        const SizedBox(height:12),TextField(controller:day,onChanged:(_)=>clear(),decoration:const InputDecoration(labelText:'تاريخ الصرف YYYY-MM-DD')),
+        const SizedBox(height:14),
+        FilledButton(onPressed:u.isEmpty||t.isEmpty?null:()async{
+          try{
+            final current=stamp();
+            final q=await o.quote(a,number(t),number(people.text),number(days.text));
+            if(mounted && current==stamp())setState((){quote=q;signature=current;});
+          }catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(messageOf(e))));}
+        },child:const Text('مراجعة الكميات')),
+        if(quote.isNotEmpty)...[
+          const SizedBox(height:12),
+          DataGrid(search:false,headers:const ['الصنف','نصيب الفرد','الإجمالي'],rows:[for(final q in quote)[value(q['name']),'${q['amount']} ${q['measure']}','${qty(q['quantity'])} ${q['base']}']]),
+          const SizedBox(height:12),
+          FilledButton(onPressed:signature!=stamp()?null:()async{
+            if(!await confirm(ctx,'اعتماد الصرف وخصم المخزون؟ لا يمكن التراجع بإلغاء العملية.')||!ctx.mounted)return;
+            await apply(ctx,()async{
+              final id=await o.issue(a,unit:number(u),assignment:number(t),people:number(people.text),days:number(days.text),day:day.text.trim(),reviewed:List.of(quote));
+              if(mounted){clear();ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('تم اعتماد إذن رقم $id')));}
+            });
+          },child:const Text('اعتماد الصرف')),
+        ],
+      ]);
+    });
+  }
+}
+
+String balanceStatus(RowData r){
+  final available=(r['balance'] as int)-(r['expired'] as int);
+  return available<=0?'نفد':available<=(r['threshold'] as int)?'قرب النفاد':'متاح';
+}
+
+class BalancesPage extends StatelessWidget{
+  const BalancesPage({super.key,required this.ops,required this.actor});
+  final Operations ops;final Account actor;
+  @override Widget build(BuildContext context)=>Loaded(load:()async=>(balances:await ops.balances(actor),expiry:await ops.expiryAlerts(actor),
+    warehouses:await ops.warehouses(actor),items:await ops.items(actor)),builder:(ctx,d,refresh){
+    Future<void> threshold()async{
+      final f=await editDialog(ctx,'حد إعادة الطلب',[
+        FieldSpec('warehouse','المستودع',choices:options(d.warehouses)),FieldSpec('item','الصنف',choices:options(d.items)),
+        const FieldSpec('amount','حد إعادة الطلب'),FieldSpec('measure','الوحدة',choices:{for(final m in catalogMeasures)m:m}),
+      ]);
+      if(f!=null&&ctx.mounted)await apply(ctx,()=>ops.setThreshold(actor,number(f['warehouse']),number(f['item']),f['amount']!,f['measure']!),refresh);
+    }
+    Future<void> details(RowData row)async{
+      try{
+        final records=await ops.reportLines(actor,search:value(row['item']));
+        final rows=records.where((r)=>r['warehouse_id']==row['warehouse_id']&&r['item_id']==row['item_id']).toList();
+        if(!ctx.mounted)return;
+        await showDialog<void>(context:ctx,builder:(dialog)=>AlertDialog(title:Text('حركة ${row['item']} · ${row['warehouse']}'),content:SizedBox(width:750,height:450,
+          child:ListView(children:[DataGrid(headers:const ['رقم العملية','التاريخ','الحركة','الكمية','الوحدة'],rows:[for(final r in rows)[value(r['operation']),value(r['day']),Operations.kinds[r['kind']]??value(r['kind']),qty(r['quantity']),value(r['measure'])]])])),
+          actions:[TextButton(onPressed:()=>Navigator.pop(dialog),child:const Text('إغلاق'))]));
+      }catch(e){if(ctx.mounted)ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text(messageOf(e))));}
+    }
+    return PageBody(title:'المخزون والتنبيهات',actions:[
+      if(actor.admin)FilledButton.icon(onPressed:threshold,icon:const Icon(Icons.tune),label:const Text('حد إعادة الطلب')),
+      OutlinedButton.icon(onPressed:refresh,icon:const Icon(Icons.refresh),label:const Text('تحديث')),
+    ],children:[
+      DataGrid(headers:const ['المستودع','الصنف','التعيينات','الوحدة','إجمالي الإضافة','إجمالي الخصم','الرصيد','منتهي الصلاحية','الحد','الحالة'],
+        rows:[for(final r in d.balances)[value(r['warehouse']),value(r['item']),value(r['assignments']),value(r['measure']),qty(r['incoming']),qty(r['outgoing']),qty(r['balance']),qty(r['expired']),qty(r['threshold']),balanceStatus(r)]],
+        onTap:(i)=>details(d.balances[i])),
+      const SizedBox(height:16),Text('الصلاحية خلال 30 يومًا أو منتهية',style:Theme.of(ctx).textTheme.titleLarge),
+      DataGrid(headers:const ['المستودع','الصنف','الصلاحية','الكمية المتبقية','الوحدة'],rows:[for(final r in d.expiry)[value(r['warehouse']),value(r['item']),value(r['expiry']),qty(r['remaining']),value(r['measure'])]]),
+    ]);
+  });
+}
+
+class DashboardPage extends StatelessWidget{
+  const DashboardPage({super.key,required this.ops,required this.actor});
+  final Operations ops;final Account actor;
+  @override Widget build(BuildContext context)=>Loaded(load:()async{
+    final month='${Operations.today().substring(0,7)}-01';
+    return (balances:await ops.balances(actor),expiry:await ops.expiryAlerts(actor),history:await ops.history(actor,from:month),
+      units:await ops.units(actor),items:await ops.items(actor));
+  },builder:(ctx,d,refresh){
+    final receipts=d.history.where((r)=>r['kind']=='receipt').length;
+    final issues=d.history.where((r)=>r['kind']=='issue').length;
+    final low=d.balances.where((r)=>balanceStatus(r)=='قرب النفاد').length;
+    final empty=d.balances.where((r)=>balanceStatus(r)=='نفد').length;
+    final totals=<String,int>{};
+    for(final r in d.balances){final unit=value(r['measure']);totals[unit]=(totals[unit]??0)+(r['balance'] as int);}
+    Widget metric(String label,String count,IconData icon)=>SizedBox(width:190,child:Card(child:Padding(padding:const EdgeInsets.all(16),child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+      Icon(icon,color:Theme.of(ctx).colorScheme.primary),const SizedBox(height:10),Text(count,style:Theme.of(ctx).textTheme.headlineSmall),Text(label),
+    ]))));
+    return PageBody(title:'لوحة التحكم',actions:[IconButton(onPressed:refresh,icon:const Icon(Icons.refresh),tooltip:'تحديث')],children:[
+      Wrap(spacing:8,runSpacing:8,children:[
+        metric('الأصناف المسجلة',d.items.length.toString(),Icons.category),metric('الوحدات النشطة',d.units.length.toString(),Icons.groups),
+        metric('الوارد هذا الشهر','$receipts',Icons.move_to_inbox),metric('الصرف هذا الشهر','$issues',Icons.outbox),
+        metric('قرب النفاد','$low',Icons.warning_amber),metric('نفد','$empty',Icons.error_outline),metric('دفعات قرب انتهاء الصلاحية','${d.expiry.length}',Icons.event_busy),
+        for(final e in totals.entries)metric('إجمالي الرصيد · ${e.key}',Quantity.show(e.value),Icons.inventory_2_outlined),
+      ]),
+      const SizedBox(height:20),Text('حركة المخزون خلال الشهر',style:Theme.of(ctx).textTheme.titleLarge),
+      Card(child:Padding(padding:const EdgeInsets.all(18),child:Column(children:[
+        for(final e in Operations.kinds.entries)Row(children:[
+          SizedBox(width:145,child:Text(e.value)),Expanded(child:Padding(padding:const EdgeInsets.symmetric(vertical:10),child:LinearProgressIndicator(
+            minHeight:16,borderRadius:BorderRadius.circular(5),
+            value:d.history.isEmpty?0:d.history.where((r)=>r['kind']==e.key).length/d.history.length))),
+          const SizedBox(width:10),Text('${d.history.where((r)=>r['kind']==e.key).length}'),
+        ]),
+      ]))),
+      const SizedBox(height:18),Text('الوارد والمنصرف لكل صنف',style:Theme.of(ctx).textTheme.titleLarge),
+      for(final r in d.balances)Card(child:Padding(padding:const EdgeInsets.all(12),child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+        Text('${r['item']} · ${r['warehouse']} (${r['measure']})'),
+        const SizedBox(height:8),Text('إضافة: ${qty(r['incoming'])}'),LinearProgressIndicator(value:(r['incoming'] as int)/math.max(1,math.max(r['incoming'] as int,r['outgoing'] as int))),
+        const SizedBox(height:7),Text('خصم: ${qty(r['outgoing'])}'),LinearProgressIndicator(value:(r['outgoing'] as int)/math.max(1,math.max(r['incoming'] as int,r['outgoing'] as int)),color:Colors.orange),
+      ]))),
+      const SizedBox(height:20),Text('أحدث العمليات',style:Theme.of(ctx).textTheme.titleLarge),
+      DataGrid(headers:const ['الرقم','التاريخ','الحركة','المستودع','المنفذ'],rows:[for(final r in d.history.take(10))[value(r['id']),value(r['day']),Operations.kinds[r['kind']]??value(r['kind']),value(r['warehouse']),value(r['actor'])]]),
+    ]);
+  });
+}
+
+class HistoryPage extends StatefulWidget{
+  const HistoryPage({super.key,required this.ops,required this.actor});
+  final Operations ops;final Account actor;
+  @override State<HistoryPage> createState()=>_HistoryPageState();
+}
+class _HistoryPageState extends State<HistoryPage>{
+  final start=TextEditingController(text:'${Operations.today().substring(0,7)}-01'),end=TextEditingController(text:Operations.today()),search=TextEditingController();
+  String kind='',mode='lines';int version=0;
+  String appliedFrom='${Operations.today().substring(0,7)}-01',appliedTo=Operations.today(),appliedSearch='';
+  void filter()=>setState((){appliedFrom=start.text.trim();appliedTo=end.text.trim();appliedSearch=search.text.trim();version++;});
+  @override void dispose(){start.dispose();end.dispose();search.dispose();super.dispose();}
+  @override Widget build(BuildContext context){
+    final o=widget.ops,a=widget.actor;
+    return Column(children:[
+      Padding(padding:const EdgeInsets.all(16),child:Wrap(spacing:8,runSpacing:8,crossAxisAlignment:WrapCrossAlignment.center,children:[
+        SizedBox(width:180,child:TextField(controller:start,decoration:const InputDecoration(labelText:'من تاريخ'))),
+        SizedBox(width:180,child:TextField(controller:end,decoration:const InputDecoration(labelText:'إلى تاريخ'))),
+        SizedBox(width:200,child:TextField(controller:search,decoration:const InputDecoration(labelText:'الصنف أو الوحدة أو المستودع'))),
+        if(!a.unitUser)DropdownButton<String>(value:kind,items:[const DropdownMenuItem(value:'',child:Text('جميع الحركات')),for(final e in Operations.kinds.entries)DropdownMenuItem(value:e.key,child:Text(e.value))],onChanged:(v)=>setState(()=>kind=v!)),
+        PopupMenuButton<String>(tooltip:'فترة جاهزة',icon:const Icon(Icons.date_range),onSelected:(v){
+          final now=DateTime.now();final date=switch(v){'day'=>now,'week'=>now.subtract(Duration(days:now.weekday-1)),'year'=>DateTime(now.year),_=>DateTime(now.year,now.month)};
+          start.text=date.toIso8601String().substring(0,10);end.text=Operations.today();filter();
+        },itemBuilder:(_)=>[for(final e in const {'day':'يومي','week':'أسبوعي','month':'شهري','year':'سنوي'}.entries)PopupMenuItem(value:e.key,child:Text(e.value))]),
+        FilledButton(onPressed:filter,child:const Text('عرض')),
+      ])),
+      if(!a.unitUser)Wrap(spacing:8,children:[
+        for(final e in const {'lines':'تفاصيل الحركات','stock':'تقرير المخزون','units':'إجمالي صرف الوحدات'}.entries)ChoiceChip(label:Text(e.value),selected:mode==e.key,onSelected:(_)=>setState(()=>mode=e.key)),
+      ]),
+      Expanded(child:Loaded(key:ValueKey('$version:$mode:$kind'),load:()async{
+        if(mode=='stock')return o.periodStock(a,from:appliedFrom,to:appliedTo,search:appliedSearch);
+        return o.reportLines(a,from:appliedFrom,to:appliedTo,kind:mode=='units'?'issue':a.unitUser?'issue':kind,search:appliedSearch);
+      },builder:(ctx,records,refresh){
+        List<String> headers;List<List<String>> rows;
+        if(mode=='stock'){
+          headers=['المستودع','الصنف','الوحدة','افتتاحي','الوارد','الصرف','الاستهلاك الداخلي','الإنتاج (صافي)','التسويات','الرصيد الختامي'];
+          rows=[for(final r in records)[value(r['warehouse']),value(r['item']),value(r['measure']),qty(r['opening']),qty(r['receipts']),qty(r['issued']),qty(r['internal']),qty(r['production']),qty(r['adjustments']),qty(r['closing'])]];
+        }else if(mode=='units'){
+          final sums=<String,int>{};
+          for(final r in records){final key=[value(r['unit_name']),value(r['item_name']),value(r['measure'])].join('\u0001');sums[key]=(sums[key]??0)-(r['quantity'] as int);}
+          headers=['الوحدة','الصنف','وحدة القياس','إجمالي الصرف'];rows=[for(final e in sums.entries)[...e.key.split('\u0001'),Quantity.show(e.value)]];
+        }else{
+          headers=['رقم العملية','التاريخ','الحركة','المستودع','الوحدة','التعيين','الأفراد','الأيام','الصنف','الكمية','وحدة القياس','المورد','المستند','الفاقد','المنفذ'];
+          rows=[for(final r in records)[value(r['operation']),value(r['day']),Operations.kinds[r['kind']]??value(r['kind']),value(r['warehouse']),value(r['unit_name']),value(r['assignment_name']),value(r['people']),value(r['days']),value(r['item_name']),qty(r['quantity']),value(r['measure']),value(r['supplier']),value(r['document']),qty(r['loss']),value(r['actor'])]];
+        }
+        Future<void> issueDocument(RowData row)async{
+          try{
+            final id=row['operation'] as int;
+            final lines=await o.details(a,id);
+            if(!ctx.mounted)return;
+            final report=ReportDocument.issue(row,lines);
+            final action=await editDialog(ctx,'إذن الصرف رقم $id',[const FieldSpec('action','الإجراء',choices:{'pdf':'حفظ PDF','print':'طباعة'})],action:'تنفيذ');
+            if(action!=null&&ctx.mounted)await FileServices.output(report,print:action['action']=='print');
+          }catch(e){if(ctx.mounted)ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text(messageOf(e))));}
+        }
+        final title=mode=='stock'?'تقرير المخزون والاستهلاك':mode=='units'?'إجمالي صرف الوحدات':'تقرير الحركات';
+        final report=ReportDocument(title,headers,rows,subtitle:'من $appliedFrom إلى $appliedTo');
+        Future<void> export(String type)async{
+          try{
+            if(type=='excel'){await FileServices.saveExcel(headers,rows,'report.xlsx');}
+            else{await FileServices.output(report,print:type=='print');}
+          }catch(e){if(ctx.mounted)ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text(messageOf(e))));}
+        }
+        return PageBody(title:title,actions:[
+          OutlinedButton.icon(onPressed:()=>export('excel'),icon:const Icon(Icons.table_chart),label:const Text('Excel')),
+          OutlinedButton.icon(onPressed:()=>export('pdf'),icon:const Icon(Icons.picture_as_pdf),label:const Text('PDF')),
+          OutlinedButton.icon(onPressed:()=>export('print'),icon:const Icon(Icons.print),label:const Text('طباعة')),
+        ],children:[
+          if(mode=='lines')const Text('اضغط على بند من صرف الوحدات لاستخراج إذن الصرف.'),
+          DataGrid(headers:headers,rows:rows,onTap:mode!='lines'?null:(i)=>records[i]['kind']=='issue'?issueDocument(records[i]):null),
+        ]);
+      })),
+    ]);
+  }
+}
+
+class AuditPage extends StatelessWidget{
+  const AuditPage({super.key,required this.ops,required this.actor});
+  final Operations ops;final Account actor;
+  @override Widget build(BuildContext context)=>Loaded(load:()=>ops.auditRows(actor),builder:(ctx,rows,refresh)=>PageBody(
+    title:'سجل العمليات',actions:[IconButton(onPressed:refresh,icon:const Icon(Icons.refresh))],children:[
+      DataGrid(headers:const ['الرقم','الوقت UTC','المستخدم','العملية','التفاصيل'],rows:[for(final r in rows)[value(r['id']),value(r['created_at']),value(r['username']),value(r['action']),value(r['detail'])]]),
+    ]));
+}
+
+class PasswordPage extends StatelessWidget{
+  const PasswordPage({super.key,required this.ops,required this.actor,required this.onLogout});
+  final Operations ops;final Account actor;final VoidCallback onLogout;
+  @override Widget build(BuildContext context)=>PageBody(title:'الإعدادات',children:[
+    ListTile(title:const Text('اسم المستخدم'),subtitle:Text(actor.username)),
+    ListTile(title:const Text('الصلاحية'),subtitle:Text(roleLabel(actor.role))),
+    Align(alignment:AlignmentDirectional.centerStart,child:FilledButton(onPressed:()async{
+      final f=await editDialog(context,'تغيير كلمة المرور',[const FieldSpec('old','كلمة المرور الحالية',secret:true),const FieldSpec('password','كلمة المرور الجديدة',secret:true),const FieldSpec('confirm','تأكيد كلمة المرور',secret:true)]);
+      if(f==null||!context.mounted)return;
+      await apply(context,()async{
+        if(f['password']!=f['confirm'])throw const FormatException('كلمتا المرور غير متطابقتين');
+        await ops.changePassword(actor,f['old']!,f['password']!);
+      },onLogout);
+    },child:const Text('تغيير كلمة المرور'))),
+  ]);
+}
+
+class ImportPage extends StatefulWidget{
+  const ImportPage({super.key,required this.ops,required this.actor});
+  final Operations ops;final Account actor;
+  @override State<ImportPage> createState()=>_ImportPageState();
+}
+class _ImportPageState extends State<ImportPage>{
+  String kind='receipt';List<List<String>> rows=[];String? filename;bool busy=false;
+  List<String> get headers=>kind=='receipt'?FileServices.receiptHeaders:FileServices.catalogHeaders;
+  Future<void> open()async{
+    final file=await FileServices.pick('xlsx');if(file==null||!mounted)return;
+    setState((){busy=true;rows=[];filename=null;});
+    try{
+      final result=await FileServices.readExcel(file,headers);
+      if(mounted)setState((){rows=result;filename=file.split(RegExp(r'[/\\]')).last;});
+    }catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(messageOf(e))));}
+    finally{if(mounted)setState(()=>busy=false);}
+  }
+  Future<void> save()async{
+    if(!await confirm(context,'استيراد ${rows.length} صف؟ يتم رفض الملف بالكامل إذا كان أي صف غير صحيح. لا تعد استيراد نفس ملف الوارد.'))return;
+    if(!mounted)return;
+    final o=widget.ops,a=widget.actor;
+    await apply(context,()async{
+      if(kind=='catalog'){
+        final parsed=<CatalogImport>[];
+        for(var i=0;i<rows.length;i++){
+          final r=rows[i];
+          try{
+            if(r[0].isEmpty||r[1].isEmpty)throw const FormatException('اسم التعيين والصنف مطلوبان');
+            Quantity.parse(r[2],r[3]);
+            parsed.add((assignment:r[0],item:r[1],amount:r[2],measure:r[3]));
+          }catch(e){throw FormatException('صف البيانات ${i+1}: $e');}
+        }
+        await o.importCatalog(a,parsed);
+      }else{
+        final ws=await o.warehouses(a),types=await o.assignments(a),items=await o.items(a);
+        int find(List<RowData> entries,String name){
+          final match=entries.where((r)=>r['name']==name).firstOrNull;
+          if(match==null)throw FormatException('اسم غير موجود أو غير مسموح: $name');
+          return match['id'] as int;
+        }
+        final parsed=<ReceiptImport>[];
+        for(var i=0;i<rows.length;i++){
+          final r=rows[i];
+          try{
+            Quantity.parse(r[3],r[4]);
+            Operations.date(r[5]);if(r[8].isNotEmpty)Operations.date(r[8]);
+            if(r[6].isEmpty||r[7].isEmpty)throw const FormatException('المستند والمورد مطلوبان');
+            parsed.add((warehouse:find(ws,r[0]),assignment:find(types,r[1]),day:r[5],document:r[6],supplier:r[7],notes:r[9],
+              line:StockLine(find(items,r[2]),r[3],r[4],expiry:r[8].isEmpty?null:r[8])));
+          }catch(e){throw FormatException('صف البيانات ${i+1}: $e');}
+        }
+        await o.importReceipts(a,parsed);
+      }
+      if(mounted)setState((){rows=[];filename=null;});
+    });
+  }
+  @override Widget build(BuildContext context)=>PageBody(title:'استيراد Excel',actions:[
+    OutlinedButton.icon(onPressed:busy?null:()async{
+      try{await FileServices.saveExcel(headers,[],'${kind}_template.xlsx');}
+      catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(messageOf(e))));}
+    },icon:const Icon(Icons.download),label:const Text('تحميل القالب')),
+    FilledButton.icon(onPressed:busy?null:open,icon:const Icon(Icons.upload_file),label:const Text('اختيار ملف')),
+  ],children:[
+    Wrap(spacing:8,children:[
+      ChoiceChip(label:const Text('الوارد'),selected:kind=='receipt',onSelected:busy?null:(_)=>setState((){kind='receipt';rows=[];filename=null;})),
+      if(widget.actor.admin)ChoiceChip(label:const Text('الأصناف والأنصبة'),selected:kind=='catalog',onSelected:busy?null:(_)=>setState((){kind='catalog';rows=[];filename=null;})),
+    ]),
+    const SizedBox(height:12),
+    Text(kind=='receipt'?'استخدم أسماء المستودعات والتعيينات والأصناف المسجلة. اكتب التاريخ كنص YYYY-MM-DD. الصلاحية والملاحظات اختياريتان.':'يتم إنشاء الأصناف والتعيينات غير الموجودة، وتحديث الأنصبة المطابقة مع تسجيل التغييرات.'),
+    const Text('وحدات القياس: جرام، كيلوجرام، ملليلتر، لتر، قطعة، عبوة.'),
+    if(busy)const LinearProgressIndicator(),
+    if(filename!=null)...[
+      const SizedBox(height:12),Text('$filename · ${rows.length} صف للمعاينة'),
+      DataGrid(headers:headers,rows:rows),
+      const SizedBox(height:12),FilledButton(onPressed:rows.isEmpty||busy?null:save,child:const Text('اعتماد الاستيراد')),
+    ],
+  ]);
+}
+
+class BackupPage extends StatelessWidget{
+  const BackupPage({super.key,required this.store,required this.actor,required this.onLogout});
+  final WarehouseStore store;final Account actor;final VoidCallback onLogout;
+  @override Widget build(BuildContext context)=>PageBody(title:'النسخ الاحتياطي والاستعادة',children:[
+    const Text('النسخة الاحتياطية تحتوي الحسابات وكافة السجلات. احفظها في مكان آمن، ولا تشارك الملف مع غير المدير.'),
+    const SizedBox(height:20),
+    Align(alignment:AlignmentDirectional.centerStart,child:FilledButton.icon(icon:const Icon(Icons.save),label:const Text('حفظ نسخة SQLite'),onPressed:()async{
+      final path=await FileServices.savePath('warehouse_backup.sqlite3','sqlite3');
+      if(path!=null&&context.mounted)await apply(context,()=>FileServices.backup(store.operations,actor,path));
+    })),
+    const SizedBox(height:12),
+    Align(alignment:AlignmentDirectional.centerStart,child:OutlinedButton.icon(icon:const Icon(Icons.restore),label:const Text('استعادة نسخة'),onPressed:()async{
+      final path=await FileServices.pick('sqlite3');
+      if(path==null||!context.mounted)return;
+      if(!await confirm(context,'ستُستبدل جميع البيانات الحالية بالنسخة المختارة ويجب تسجيل الدخول من جديد. احفظ نسخة من البيانات الحالية أولاً.')||!context.mounted)return;
+      await apply(context,()=>FileServices.restore(store.operations,actor,path),onLogout);
+    })),
+  ]);
+}
