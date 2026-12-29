@@ -114,8 +114,11 @@
 ### التحقق والمتبقي
 - تم فحص إنشاء مخطط SQLite وتجهيز الاستعلامات المضمّنة باستخدام SQLite المحلي. هذه ليست بديلاً عن اختبار Flutter.
 - أُضيفت اختبارات Dart للقياسات، صلاحيات الأدوار، رفض الصرف الذري، الصلاحية، rollback استيراد Excel، PDF، النسخ والاستعادة.
-- بيئة الإعداد لا تحتوي Flutter SDK. لم يتم الادعاء أن `flutter analyze` أو `flutter test` أو بناء Windows نجحت بعد.
-- [ ] تشغيل تحليل Flutter والاختبارات وبناء Windows.
+- تم تشغيل Flutter 3.50.4 على Windows من خلال GitHub Actions. أول تشغيل كشف اسم متغير غير صحيح في شاشة الصرف وتم إصلاحه. في التشغيل الثاني عند commit `8676fde` نجحت خطوات `flutter pub get` و`flutter analyze` و`flutter test` و`flutter build windows --release` ورفع ملف التوزيع.
+- [x] تشغيل تحليل Flutter والاختبارات وبناء Windows.
+- [x] التحقق من سلامة ZIP الناتج: يحتوي `warehouse_flutter.exe` وFlutter DLL وSQLite وPDFium والأصول والخطوط. SHA-256: `717c538e241de2ac7325933945c39c652a1b349af18272869e84295f51c87a80`.
+- [x] حفظ `pubspec.lock` الناتج من نفس البناء لتثبيت إصدارات المكتبات.
+- [رابط تشغيل GitHub Actions وملف warehouse-windows-release](https://github.com/AbdelgawadM/food-warehouse-desktop/actions/runs/52462148397#artifacts).
 - [ ] تجربة الدورة كاملة على جهاز Windows، بما فيها استيراد نموذج العميل الواقعي وطباعة PDF.
 - [ ] مراجعة قواعد الصلاحيات، الدفعات، حد النفاد، التسويات، وقالب Excel مع العميل.
 - [ ] مراجعة التقارير التفصيلية وشكل الإذن عند عدد كبير من الأصناف.

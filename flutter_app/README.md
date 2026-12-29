@@ -36,4 +36,4 @@ flutter run -d windows
 
 ## التحقق
 
-توجد اختبارات Dart لسلامة القياسات، الصلاحيات، الصرف الذري، الاستيراد، PDF، النسخ والاستعادة وحفظ المستودعات. لم تتوفر Flutter SDK في بيئة إعداد هذه النسخة؛ يجب اجتياز `flutter analyze` و`flutter test` و`flutter build windows --release` ثم الاختبار اليدوي الفعلي للواجهة والطباعة قبل اعتماد نسخة إنتاج.
+توجد اختبارات Dart لسلامة القياسات، الصلاحيات، الصرف الذري، الاستيراد، PDF، النسخ والاستعادة وحفظ المستودعات. نجحت `flutter analyze` و`flutter test` و`flutter build windows --release` على Windows باستخدام Flutter 3.50.4 في [GitHub Actions](https://github.com/AbdelgawadM/food-warehouse-desktop/actions/runs/52462148397#artifacts)، وتم التحقق من سلامة ملف `warehouse-windows-release`. نزّل الملف وفك ضغطه بالكامل ثم شغّل `warehouse_flutter.exe`. الاختبار اليدوي الفعلي للواجهة والطباعة ما زال مطلوبًا قبل اعتماد نسخة إنتاج.
