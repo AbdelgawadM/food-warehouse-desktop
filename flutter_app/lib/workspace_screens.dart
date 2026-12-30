@@ -37,11 +37,26 @@ Future<void> apply(BuildContext context,Future<void> Function() action,[VoidCall
   }
 }
 
+Future<String?> chooseDate(BuildContext context,String current,{bool future=false})async{
+  final now=DateTime.now();
+  final min=DateTime(1900),max=future?DateTime(2200):DateTime(now.year,now.month,now.day);
+  final parsed=DateTime.tryParse(current)??now;
+  final initial=parsed.isBefore(min)?min:parsed.isAfter(max)?max:parsed;
+  final chosen=await showDatePicker(context:context,firstDate:min,lastDate:max,initialDate:initial);
+  return chosen?.toIso8601String().substring(0,10);
+}
+class CalendarField extends StatelessWidget{
+  const CalendarField({super.key,required this.controller,required this.label,this.onChanged});
+  final TextEditingController controller;final String label;final VoidCallback? onChanged;
+  @override Widget build(BuildContext context)=>TextField(controller:controller,readOnly:true,
+    decoration:InputDecoration(labelText:label,suffixIcon:const Icon(Icons.calendar_month)),
+    onTap:()async{final d=await chooseDate(context,controller.text);if(d!=null&&context.mounted){controller.text=d;onChanged?.call();}});
+}
 class FieldSpec{
-  const FieldSpec(this.key,this.label,{this.initial='',this.choices,this.secret=false,this.required=true});
+  const FieldSpec(this.key,this.label,{this.initial='',this.choices,this.secret=false,this.required=true,this.isDate=false});
   final String key,label,initial;
   final Map<String,String>? choices;
-  final bool secret,required;
+  final bool secret,required,isDate;
 }
 Future<Map<String,String>?> editDialog(BuildContext context,String title,List<FieldSpec> fields,{String action='حفظ'})async{
   final entries={for(final f in fields)f.key:f.choices!=null && !f.choices!.containsKey(f.initial)?first(f.choices!):f.initial};
@@ -49,7 +64,16 @@ Future<Map<String,String>?> editDialog(BuildContext context,String title,List<Fi
   return showDialog<Map<String,String>>(context:context,builder:(ctx)=>AlertDialog(
     title:Text(title),
     content:SizedBox(width:480,child:Form(key:form,child:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[
-      for(final f in fields)Padding(padding:const EdgeInsets.only(bottom:12),child:f.choices==null
+      for(final f in fields)Padding(padding:const EdgeInsets.only(bottom:12),child:f.isDate
+        ?FormField<String>(initialValue:entries[f.key],validator:(v)=>f.required&&(v??'').isEmpty?'الحقل مطلوب':null,
+          builder:(state)=>InputDecorator(decoration:InputDecoration(labelText:f.label,errorText:state.errorText),child:Row(children:[
+            Expanded(child:TextButton(onPressed:()async{
+              final date=await chooseDate(ctx,state.value??'',future:true);
+              if(date!=null&&state.mounted){entries[f.key]=date;state.didChange(date);}
+            },child:Text((state.value??'').isEmpty?'اختيار التاريخ':state.value!))),
+            if(!f.required&&state.value?.isNotEmpty==true)IconButton(tooltip:'مسح التاريخ',onPressed:(){entries[f.key]='';state.didChange('');},icon:const Icon(Icons.clear)),
+          ])))
+        :f.choices==null
         ?TextFormField(initialValue:entries[f.key],obscureText:f.secret,decoration:InputDecoration(labelText:f.label),
           onChanged:(v)=>entries[f.key]=v, validator:(v)=>f.required && (v??'').trim().isEmpty?'الحقل مطلوب':null)
         // ignore: deprecated_member_use
@@ -177,7 +201,7 @@ class _MovementPageState extends State<MovementPage>{
   @override Widget build(BuildContext context){
     final o=widget.ops,a=widget.actor,k=widget.kind;
     final positive=['receipt','opening','adjustment_in'].contains(k);
-    return Loaded(key:ValueKey(k),load:()async=>(warehouses:await o.warehouses(a),items:await o.items(a),assignments:await o.assignments(a)),
+    return Loaded(key:ValueKey(k),load:()async=>(warehouses:await o.warehouses(a),items:await o.items(a),assignments:await o.assignments(a),suppliers:k=='receipt'?await o.suppliers(a):<RowData>[]),
       builder:(ctx,data,refresh){
         final ws=options(data.warehouses),items=options(data.items),types=options(data.assignments);
         final selectedWarehouse=ws.containsKey(warehouse)?warehouse!:first(ws);
@@ -186,7 +210,7 @@ class _MovementPageState extends State<MovementPage>{
           final f=await editDialog(ctx,output?'إضافة منتج نهائي':'إضافة صنف',[
             FieldSpec('item','الصنف',choices:items),const FieldSpec('amount','الكمية'),
             FieldSpec('measure','وحدة القياس',choices:{for(final m in catalogMeasures)m:m}),
-            if(positive||output)const FieldSpec('expiry','تاريخ الصلاحية YYYY-MM-DD (اختياري)',required:false),
+            if(positive||output)const FieldSpec('expiry','تاريخ الصلاحية (اختياري)',required:false,isDate:true),
             if(k=='production'&&!output)const FieldSpec('loss','الفاقد ضمن الكمية الخام',initial:'0'),
           ],action:'إضافة');
           if(f==null||!mounted)return;
@@ -206,24 +230,38 @@ class _MovementPageState extends State<MovementPage>{
         return PageBody(title:Operations.kinds[k]!,children:[
           if(ws.isEmpty||items.isEmpty||k=='receipt'&&types.isEmpty)const Text('أكمل تعريف المستودعات والأصناف وأنواع التعيين أولاً.'),
           // ignore: deprecated_member_use
-          DropdownButtonFormField<String>(value:selectedWarehouse.isEmpty?null:selectedWarehouse,decoration:const InputDecoration(labelText:'المستودع'),
+          if(k!='receipt')DropdownButtonFormField<String>(value:selectedWarehouse.isEmpty?null:selectedWarehouse,decoration:const InputDecoration(labelText:'المستودع'),
             items:[for(final e in ws.entries)DropdownMenuItem(value:e.key,child:Text(e.value))],onChanged:(v)=>setState(()=>warehouse=v)),
           const SizedBox(height:12),
           if(k=='receipt')...[
+            Row(children:[
+              Expanded(child:DropdownButtonFormField<String>(
+                key:ValueKey('supplier:${supplier.text}'),initialValue:data.suppliers.any((r)=>r['name']==supplier.text)?supplier.text:null,
+                isExpanded:true,decoration:const InputDecoration(labelText:'الجهة الموردة'),
+                items:[for(final r in data.suppliers)DropdownMenuItem(value:value(r['name']),child:Text(value(r['name'])))],
+                onChanged:(v)=>setState(()=>supplier.text=v??''))),
+              const SizedBox(width:12),
+              OutlinedButton.icon(icon:const Icon(Icons.add),label:const Text('إضافة جهة'),onPressed:()async{
+                final f=await editDialog(ctx,'إضافة جهة موردة',[const FieldSpec('name','اسم الجهة الموردة')]);
+                if(f==null||!ctx.mounted)return;
+                await apply(ctx,()async{await o.saveSupplier(a,f['name']!);if(mounted)setState(()=>supplier.text=f['name']!.trim());},refresh);
+              }),
+            ]),
+            const SizedBox(height:12),
             // ignore: deprecated_member_use
             DropdownButtonFormField<String>(value:selectedAssignment.isEmpty?null:selectedAssignment,decoration:const InputDecoration(labelText:'نوع التعيين'),
               items:[for(final e in types.entries)DropdownMenuItem(value:e.key,child:Text(e.value))],onChanged:(v)=>setState(()=>assignment=v)),
             const SizedBox(height:12),TextField(controller:document,decoration:const InputDecoration(labelText:'رقم مستند الاستلام')),
-            const SizedBox(height:12),TextField(controller:supplier,decoration:const InputDecoration(labelText:'المورد')),const SizedBox(height:12),
+            const SizedBox(height:12),
           ],
           if(k=='internal')...[TextField(controller:people,decoration:const InputDecoration(labelText:'عدد المستفيدين')),const SizedBox(height:12)],
-          TextField(controller:day,decoration:const InputDecoration(labelText:'التاريخ YYYY-MM-DD')),
+          CalendarField(controller:day,label:'التاريخ'),
           const SizedBox(height:12),TextField(controller:notes,decoration:const InputDecoration(labelText:'ملاحظات / سبب التسوية')),
           const SizedBox(height:18),Text(k=='production'?'المواد الخام':'الأصناف',style:Theme.of(ctx).textTheme.titleMedium),
           listing(lines,false),
           if(k=='production')...[const Divider(),Text('النواتج',style:Theme.of(ctx).textTheme.titleMedium),listing(outputs,true)],
           const SizedBox(height:20),
-          FilledButton(onPressed:lines.isEmpty||selectedWarehouse.isEmpty||k=='production'&&outputs.isEmpty||k=='receipt'&&selectedAssignment.isEmpty?null:()async{
+          FilledButton(onPressed:lines.isEmpty||selectedWarehouse.isEmpty||k=='production'&&outputs.isEmpty||k=='receipt'&&(selectedAssignment.isEmpty||supplier.text.isEmpty)?null:()async{
             if(!await confirm(ctx,'اعتماد الحركة وتحديث المخزون؟')||!ctx.mounted)return;
             await apply(ctx,()async{
               await o.move(a,kind:k,warehouse:number(selectedWarehouse),day:day.text.trim(),lines:List.of(lines),outputs:List.of(outputs),
@@ -275,13 +313,18 @@ class _IssuePageState extends State<IssuePage>{
         if(u.isEmpty||types.isEmpty)const Text('لا توجد وحدة أو تعيين مفعّل متاح لهذا الحساب.'),
         // ignore: deprecated_member_use
         if(!widget.internal)DropdownButtonFormField<String>(value:u.isEmpty?null:u,decoration:const InputDecoration(labelText:'الوحدة'),items:[for(final e in us.entries)DropdownMenuItem(value:e.key,child:Text(e.value))],onChanged:a.unitUser?null:(v){unit=v;clear();}),
+        if(!widget.internal&&u.isNotEmpty)...[
+          Text('معدل الصرف: ${Operations.issueRateLabel(data.units.firstWhere((r)=>r['id'].toString()==u))}'),
+          if((data.units.firstWhere((r)=>r['id'].toString()==u)['issue_notes']?.toString()??'').isNotEmpty)
+            Text(value(data.units.firstWhere((r)=>r['id'].toString()==u)['issue_notes'])),
+        ],
         const SizedBox(height:12),
         // ignore: deprecated_member_use
         DropdownButtonFormField<String>(value:t.isEmpty?null:t,decoration:const InputDecoration(labelText:'نوع التعيين'),items:[for(final e in types.entries)DropdownMenuItem(value:e.key,child:Text(e.value))],onChanged:(v){assignment=v;excluded.clear();clear();}),
         const SizedBox(height:12),
         Row(children:[Expanded(child:TextField(controller:people,onChanged:(_)=>clear(),decoration:const InputDecoration(labelText:'عدد الأفراد'))),
           const SizedBox(width:12),Expanded(child:TextField(controller:days,onChanged:(_)=>clear(),decoration:const InputDecoration(labelText:'عدد الأيام')))]),
-        const SizedBox(height:12),TextField(controller:day,onChanged:(_)=>clear(),decoration:const InputDecoration(labelText:'تاريخ الصرف YYYY-MM-DD')),
+        const SizedBox(height:12),CalendarField(controller:day,label:'تاريخ الصرف',onChanged:clear),
         const SizedBox(height:14),
         FilledButton(onPressed:u.isEmpty||t.isEmpty?null:()async{
           try{
@@ -289,21 +332,30 @@ class _IssuePageState extends State<IssuePage>{
             final q=await o.quote(a,number(t),number(people.text),number(days.text));
             if(mounted && current==stamp())setState((){quote=q;signature=current;excluded..clear()..addAll(q.map((r)=>r['item_id'] as int));});
           }catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(messageOf(e))));}
-        },child:const Text('مراجعة الكميات')),
+        },child:const Text('اختيار الأصناف')),
         if(quote.isNotEmpty)...[
           const SizedBox(height:12),
           for(final q in quote)CheckboxListTile(
             value:!excluded.contains(q['item_id']),title:Text(value(q['name'])),
-            subtitle:Text('الإجمالي: ${qty(q['quantity'])} ${q['base']}${a.admin?'  (نصيب الفرد: ${q['amount']} ${q['measure']})':''}'),
             onChanged:(v)=>setState((){v==true?excluded.remove(q['item_id']):excluded.add(q['item_id'] as int);})),
           const SizedBox(height:12),
           FilledButton(onPressed:signature!=stamp()||quote.every((q)=>excluded.contains(q['item_id']))?null:()async{
-            if(!await confirm(ctx,'اعتماد الصرف وخصم المخزون؟ لا يمكن التراجع بإلغاء العملية.')||!ctx.mounted)return;
+            final selected=quote.where((q)=>!excluded.contains(q['item_id'])).toList();
+            final confirmed=await showDialog<bool>(context:ctx,builder:(dialog)=>AlertDialog(
+              title:const Text('مراجعة إجمالي كميات الصرف'),
+              content:SizedBox(width:480,child:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[
+                for(final q in selected)ListTile(title:Text(value(q['name'])),trailing:Text('${qty(q['quantity'])} ${q['base']}')),
+                const Text('اعتماد العملية يخصم الكميات من المخزون.'),
+              ]))),
+              actions:[TextButton(onPressed:()=>Navigator.pop(dialog,false),child:const Text('إلغاء')),
+                FilledButton(onPressed:()=>Navigator.pop(dialog,true),child:const Text('اعتماد الصرف'))],
+            ));
+            if(confirmed!=true||!ctx.mounted)return;
             await apply(ctx,()async{
               final id=await o.issue(a,unit:widget.internal?null:number(u),items:{for(final q in quote)if(!excluded.contains(q['item_id']))q['item_id'] as int},assignment:number(t),people:number(people.text),days:number(days.text),day:day.text.trim(),reviewed:quote.where((q)=>!excluded.contains(q['item_id'])).toList());
               if(mounted){clear();ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('تم اعتماد إذن رقم $id')));}
             });
-          },child:const Text('اعتماد الصرف')),
+          },child:const Text('مراجعة واعتماد الصرف')),
         ],
       ]);
     });
@@ -429,8 +481,8 @@ class _HistoryPageState extends State<HistoryPage>{
     final o=widget.ops,a=widget.actor;
     return Column(children:[
       Padding(padding:const EdgeInsets.all(16),child:Wrap(spacing:8,runSpacing:8,crossAxisAlignment:WrapCrossAlignment.center,children:[
-        SizedBox(width:180,child:TextField(controller:start,decoration:const InputDecoration(labelText:'من تاريخ'))),
-        SizedBox(width:180,child:TextField(controller:end,decoration:const InputDecoration(labelText:'إلى تاريخ'))),
+        SizedBox(width:180,child:CalendarField(controller:start,label:'من تاريخ')),
+        SizedBox(width:180,child:CalendarField(controller:end,label:'إلى تاريخ')),
         SizedBox(width:200,child:TextField(controller:search,decoration:const InputDecoration(labelText:'الصنف أو الوحدة أو المستودع'))),
         if(mode=='units')FutureBuilder<List<RowData>>(future:o.units(a),builder:(context,snapshot){
           final units=options(snapshot.data??[]);
@@ -614,11 +666,16 @@ class UnitsPage extends StatelessWidget{
   final Operations ops;final Account actor;
   @override Widget build(BuildContext context)=>Loaded(load:()=>ops.units(actor),builder:(ctx,rows,refresh){
     Future<void> edit([RowData? r])async{
-      final f=await editDialog(ctx,r==null?'إضافة وحدة':'تعديل الوحدة',[FieldSpec('name','اسم الوحدة',initial:r?['name']?.toString()??'')]);
-      if(f!=null&&ctx.mounted)await apply(ctx,()=>ops.saveUnit(actor,f['name']!,id:r?['id'] as int?),refresh);
+      final f=await editDialog(ctx,r==null?'إضافة وحدة':'تعديل الوحدة',[
+        FieldSpec('name','اسم الوحدة',initial:r?['name']?.toString()??''),
+        FieldSpec('period','فترة معدل الصرف',initial:r?['issue_period']?.toString()??'unscheduled',choices:Operations.issuePeriods),
+        FieldSpec('count','عدد مرات الصرف في الفترة',initial:r?['issue_count']?.toString()??'1'),
+        FieldSpec('notes','تفاصيل المعدل (مثال: السبت والثلاثاء)',initial:r?['issue_notes']?.toString()??'',required:false),
+      ]);
+      if(f!=null&&ctx.mounted)await apply(ctx,()=>ops.saveUnit(actor,f['name']!,id:r?['id'] as int?,period:f['period'],count:number(f['count']),notes:f['notes']),refresh);
     }
     return PageBody(title:'الوحدات',actions:[FilledButton.icon(onPressed:()=>edit(),icon:const Icon(Icons.add),label:const Text('إضافة وحدة'))],
-      children:[DataGrid(headers:const ['اسم الوحدة'],rows:[for(final r in rows)[value(r['name'])]],onTap:(i)=>edit(rows[i]))]);
+      children:[DataGrid(headers:const ['اسم الوحدة','معدل الصرف','التفاصيل'],rows:[for(final r in rows)[value(r['name']),Operations.issueRateLabel(r),value(r['issue_notes'])]],onTap:(i)=>edit(rows[i]))]);
   });
 }
 
@@ -641,3 +698,4 @@ class BackupPage extends StatelessWidget{
     })),
   ]);
 }
+

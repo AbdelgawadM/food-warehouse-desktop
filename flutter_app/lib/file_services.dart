@@ -23,6 +23,8 @@ class ReportDocument{
 }
 
 class FileServices{
+  static const assignmentHeaders=['اسم الصنف','نصيب الفرد'];
+  static const assignmentMeasureHeaders=['اسم الصنف','نصيب الفرد','وحدة القياس'];
   static const catalogHeaders=['نوع التعيين','الصنف','نصيب الفرد','وحدة القياس'];
   static const receiptHeaders=['المستودع','نوع التعيين','الصنف','الكمية','وحدة القياس','التاريخ','المستند','المورد','الصلاحية','ملاحظات'];
   static Future<String?> pick(String extension)async{
@@ -43,7 +45,7 @@ class FileServices{
     final bytes=book.encode();if(bytes==null)throw const FormatException('تعذّر إنشاء ملف Excel');
     await File(filename).writeAsBytes(bytes,flush:true);
   }
-  static Future<List<List<String>>> readExcel(String path,List<String> expected)async{
+  static Future<List<List<String>>> readExcel(String path,List<String> expected,{bool optionalMeasure=false})async{
     final file=File(path);
     if(await file.length()>25*1024*1024)throw const FormatException('حجم الملف أكبر من 25 ميجابايت');
     final book=Excel.decodeBytes(await file.readAsBytes());
@@ -56,6 +58,7 @@ class FileServices{
       return raw is TextCellValue?raw.value.toString().trim():raw?.toString().trim()??'';
     }
     final header=tab.rows.first.map(cell).toList();
+    if(optionalMeasure && header.length>=2 && header[0]==assignmentHeaders[0] && header[1]==assignmentHeaders[1] && (header.length==2||header.skip(2).every((v)=>v.isEmpty)))expected=assignmentHeaders;
     if(header.length<expected.length||List.generate(expected.length,(i)=>header[i]==expected[i]).contains(false)){
       throw const FormatException('عناوين الأعمدة غير مطابقة للقالب');
     }
@@ -112,7 +115,7 @@ class FileServices{
     else{final path=await savePath('report.pdf','pdf');if(path!=null)await File(path).writeAsBytes(bytes,flush:true);}
   }
 
-  static const tables=['warehouses','items','assignment_types','assignment_items','portion_history','operating_units','app_users','audit_log','stock_operations','stock_lines','stock_lots','stock_thresholds'];
+  static const tables=['warehouses','items','assignment_types','assignment_items','portion_history','operating_units','app_users','audit_log','stock_operations','stock_lines','stock_lots','stock_thresholds','supplier_sources'];
   static Future<void> backup(Operations ops,Account actor,String destination)async{
     await ops.requireAdmin(ops.db,actor);
     if(p.equals(p.absolute(destination),p.absolute(ops.db.path)))throw const FormatException('اختر ملفًا مختلفًا عن قاعدة العمل');
@@ -138,8 +141,10 @@ class FileServices{
       for(final table in tables){
         final cols=await backup.rawQuery('PRAGMA table_info($table)');
         final expected=await ops.db.rawQuery('PRAGMA table_info($table)');
+        if(table=='supplier_sources'&&cols.isEmpty){snapshot[table]=[];continue;}
         final names=cols.map((r)=>r['name']).join('|');
-        final oldCompatible=['app_users','stock_operations'].contains(table)&&names==expected.where((r)=>r['name']!='leader').map((r)=>r['name']).join('|');
+        final oldCompatible=(['app_users','stock_operations'].contains(table)&&names==expected.where((r)=>r['name']!='leader').map((r)=>r['name']).join('|'))||
+          (table=='operating_units'&&names==expected.where((r)=>!['issue_period','issue_count','issue_notes'].contains(r['name'])).map((r)=>r['name']).join('|'));
         if(cols.isEmpty || (names!=expected.map((r)=>r['name']).join('|')&&!oldCompatible)){
           throw FormatException('النسخة غير متوافقة: $table');
         }
@@ -158,9 +163,11 @@ class FileServices{
         await ops.requireAdmin(t,actor);
         for(final table in tables.reversed){await t.delete(table);}
         for(final table in tables){for(final r in snapshot[table]!){await t.insert(table,r);}}
+        await Operations.seedSuppliers(t);
         await Operations.normalizeAccounts(t);
         await t.insert('audit_log',{'actor_id':null,'action':'restore','detail':'استعادة بواسطة ${actor.username}'});
       });
     }finally{await backup.close();}
   }
 }
+

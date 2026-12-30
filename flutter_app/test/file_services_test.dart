@@ -21,6 +21,17 @@ void main(){
     expect(await FileServices.readExcel(f.path,FileServices.catalogHeaders),[['تعيين','أرز','100','جرام']]);
     await expectLater(FileServices.readExcel(f.path,FileServices.receiptHeaders),throwsFormatException);
   });
+  test('selected assignment Excel without a measure column',()async{
+    final dir=await Directory.systemTemp.createTemp();
+    addTearDown(()=>dir.delete(recursive:true));
+    final f=File(p.join(dir.path,'example.xlsx'));
+    final book=Excel.createExcel();
+    final sheet=book[book.getDefaultSheet()??'Sheet1'];
+    sheet.appendRow([for(final h in FileServices.assignmentHeaders)TextCellValue(h)]);
+    sheet.appendRow([TextCellValue('أرز'),IntCellValue(100)]);
+    await f.writeAsBytes(book.encode()!);
+    expect(await FileServices.readExcel(f.path,FileServices.assignmentMeasureHeaders,optionalMeasure:true),[['أرز','100']]);
+  });
   test('generates Arabic PDF with bundled fonts',()async{
     final data=await FileServices.pdf(const ReportDocument('إذن صرف',['الصنف','الكمية'],[['أرز','100 جرام']],subtitle:'وحدة أ',issueSlip:true));
     expect(String.fromCharCodes(data.take(4)),'%PDF');
@@ -53,3 +64,4 @@ void main(){
     expect((await store.list()).single.name,'أ');
   },timeout:const Timeout(Duration(minutes:3)));
 }
+

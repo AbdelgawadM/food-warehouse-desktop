@@ -88,9 +88,13 @@ class _SignInScreenState extends State<SignInScreen>{
   @override void initState(){super.initState();check();}
   Future<void> check()async{final n=await widget.store.operations.needsKeeper();if(mounted)setState(()=>noKeeper=n);}
   Future<void> register()async{
-    final f=await editDialog(context,'إنشاء حساب مسؤول المستودع',const [FieldSpec('user','اسم المستخدم'),FieldSpec('pass','كلمة المرور',secret:true),FieldSpec('leader','اسم قائد الوحدة')]);
+    final needsWarehouse=await widget.store.operations.keeperNeedsWarehouse();
+    if(!mounted)return;
+    final f=await editDialog(context,'إنشاء حساب مسؤول المستودع',[
+      const FieldSpec('user','اسم المستخدم'),const FieldSpec('pass','كلمة المرور',secret:true),
+      const FieldSpec('leader','اسم قائد الوحدة'),if(needsWarehouse)const FieldSpec('warehouse','اسم المستودع')]);
     if(f==null||!mounted)return;
-    await apply(context,()=>widget.store.operations.registerKeeper(f['user']!,f['pass']!,f['leader']!),check);
+    await apply(context,()=>widget.store.operations.registerKeeper(f['user']!,f['pass']!,f['leader']!,warehouseName:f['warehouse']??''),check);
   }
   Future<void> submit()async{
     if(busy)return;
@@ -122,8 +126,10 @@ class _SignInScreenState extends State<SignInScreen>{
         if(widget.setup)...[const SizedBox(height:14),TextField(controller:confirm,obscureText:hide,enabled:!busy,decoration:const InputDecoration(labelText:'تأكيد كلمة المرور'),onSubmitted:(_)=>submit())],
         if(error!=null)...[const SizedBox(height:12),Text(error!,style:TextStyle(color:Theme.of(context).colorScheme.error))],
         const SizedBox(height:20),
-        FilledButton(onPressed:busy?null:submit,child:Padding(padding:const EdgeInsets.all(12),child:Text(busy?'جارٍ التحقق...':widget.setup?'إعداد المدير':'دخول'))),
-        if(noKeeper&&!widget.setup)TextButton(onPressed:busy?null:register,child:const Text('إنشاء حساب مسؤول المستودع')),
+        Wrap(alignment:WrapAlignment.center,spacing:12,runSpacing:8,children:[
+          FilledButton(onPressed:busy?null:submit,child:Padding(padding:const EdgeInsets.all(12),child:Text(busy?'جارٍ التحقق...':widget.setup?'إعداد المدير':'دخول'))),
+          if(noKeeper&&!widget.setup)OutlinedButton(onPressed:busy?null:register,child:const Text('إنشاء حساب مسؤول المستودع')),
+        ]),
       ]))),
     ),
   )));
@@ -150,9 +156,9 @@ class _WorkspaceShellState extends State<WorkspaceShell>{
       if(a.admin)(title:'الإنتاج والتجهيز',icon:Icons.factory_outlined,screen:MovementPage(ops:o,actor:a,kind:'production')),
       if(a.role=='manager')(title:'الاستهلاك الداخلي',icon:Icons.restaurant_outlined,screen:IssuePage(key:const ValueKey('internal'),ops:o,actor:a,internal:true)),
       if(a.admin)(title:'الأرصدة والتسويات',icon:Icons.balance_outlined,screen:AdjustmentsPage(ops:o,actor:a)),
-      (title:'التقارير وسجل العمليات',icon:Icons.assessment_outlined,screen:HistoryPage(ops:o,actor:a)),
+      (title:'التقارير',icon:Icons.assessment_outlined,screen:HistoryPage(ops:o,actor:a)),
       if(!a.unitUser)(title:'استيراد Excel',icon:Icons.upload_file_outlined,screen:ImportPage(ops:o,actor:a)),
-      (title:'سجل العمليات',icon:Icons.history_outlined,screen:AuditPage(ops:o,actor:a)),
+      if(a.admin)(title:'سجل العمليات',icon:Icons.history_outlined,screen:AuditPage(ops:o,actor:a)),
       if(a.admin)(title:'النسخ الاحتياطي',icon:Icons.backup_outlined,screen:BackupPage(store:s,actor:a,onLogout:widget.onLogout)),
       (title:'الإعدادات',icon:Icons.settings_outlined,screen:PasswordPage(ops:o,actor:a,onLogout:widget.onLogout)),
     ];
@@ -178,3 +184,4 @@ class _WorkspaceShellState extends State<WorkspaceShell>{
     }));
   }
 }
+
