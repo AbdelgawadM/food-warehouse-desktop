@@ -50,7 +50,10 @@ class WarehouseStore {
     final name = rawName.trim();
     if (name.isEmpty) throw ArgumentError.value(rawName, 'name');
     return _database.transaction((transaction) async {
-      if (actor != null) await operations.requireAdmin(transaction, actor);
+      if (actor != null) {
+        await operations.requireAdmin(transaction, actor);
+        if ((await transaction.query('warehouses',limit:1)).isNotEmpty) throw const FormatException('المستودع مسجل بالفعل');
+      }
       await transaction.rawInsert(
         'INSERT INTO warehouses (name) VALUES (?) '
         'ON CONFLICT(name) DO NOTHING',

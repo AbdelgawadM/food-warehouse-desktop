@@ -14,10 +14,10 @@ class ReportDocument{
   final String title,subtitle;final List<String> headers;final List<List<String>> rows;final bool issueSlip;
   factory ReportDocument.issue(RowData header,List<RowData> lines)=>ReportDocument(
     'إذن صرف رقم ${header['operation']}',
-    ['الصنف','نصيب الفرد','عدد الأفراد','عدد الأيام','الكمية المصروفة','وحدة القياس'],
-    [for(final l in lines)[l['item_name'].toString(),'${l['portion']} ${l['portion_measure']}',header['people'].toString(),header['days'].toString(),
+    ['الصنف','عدد الأفراد','عدد الأيام','الكمية المصروفة','وحدة القياس'],
+    [for(final l in lines)[l['item_name'].toString(),(header['people']??'—').toString(),(header['days']??'—').toString(),
       Quantity.show((l['quantity'] as int).abs()),l['measure'].toString()]],
-    subtitle:'التاريخ: ${header['day']}     الوحدة: ${header['unit_name']}     المستودع: ${header['warehouse']}\nنوع التعيين: ${header['assignment_name']}     عدد الأفراد: ${header['people']}     عدد الأيام: ${header['days']}     المنفذ: ${header['actor']}',
+    subtitle:'التاريخ: ${header['day']}     الوحدة: ${(header['kind']=='internal'?'الاستهلاك الداخلي':header['unit_name'])}     المستودع: ${header['warehouse']}\nنوع التعيين: ${header['assignment_name']}     عدد الأفراد: ${header['people']}     عدد الأيام: ${header['days']}     المنفذ: ${header['actor']}     قائد الوحدة: ${header['leader']??'—'}',
     issueSlip:true,
   );
 }
@@ -138,7 +138,9 @@ class FileServices{
       for(final table in tables){
         final cols=await backup.rawQuery('PRAGMA table_info($table)');
         final expected=await ops.db.rawQuery('PRAGMA table_info($table)');
-        if(cols.isEmpty || cols.map((r)=>r['name']).join('|')!=expected.map((r)=>r['name']).join('|')){
+        final names=cols.map((r)=>r['name']).join('|');
+        final oldCompatible=['app_users','stock_operations'].contains(table)&&names==expected.where((r)=>r['name']!='leader').map((r)=>r['name']).join('|');
+        if(cols.isEmpty || (names!=expected.map((r)=>r['name']).join('|')&&!oldCompatible)){
           throw FormatException('النسخة غير متوافقة: $table');
         }
         snapshot[table]=await backup.query(table);
@@ -156,6 +158,7 @@ class FileServices{
         await ops.requireAdmin(t,actor);
         for(final table in tables.reversed){await t.delete(table);}
         for(final table in tables){for(final r in snapshot[table]!){await t.insert(table,r);}}
+        await Operations.normalizeAccounts(t);
         await t.insert('audit_log',{'actor_id':null,'action':'restore','detail':'استعادة بواسطة ${actor.username}'});
       });
     }finally{await backup.close();}

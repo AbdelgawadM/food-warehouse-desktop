@@ -84,7 +84,14 @@ class SignInScreen extends StatefulWidget{
 }
 class _SignInScreenState extends State<SignInScreen>{
   final user=TextEditingController(),password=TextEditingController(),confirm=TextEditingController();
-  bool busy=false,hide=true;String? error;
+  bool busy=false,hide=true,noKeeper=false;String? error;
+  @override void initState(){super.initState();check();}
+  Future<void> check()async{final n=await widget.store.operations.needsKeeper();if(mounted)setState(()=>noKeeper=n);}
+  Future<void> register()async{
+    final f=await editDialog(context,'إنشاء حساب مسؤول المستودع',const [FieldSpec('user','اسم المستخدم'),FieldSpec('pass','كلمة المرور',secret:true),FieldSpec('leader','اسم قائد الوحدة')]);
+    if(f==null||!mounted)return;
+    await apply(context,()=>widget.store.operations.registerKeeper(f['user']!,f['pass']!,f['leader']!),check);
+  }
   Future<void> submit()async{
     if(busy)return;
     setState((){busy=true;error=null;});
@@ -116,6 +123,7 @@ class _SignInScreenState extends State<SignInScreen>{
         if(error!=null)...[const SizedBox(height:12),Text(error!,style:TextStyle(color:Theme.of(context).colorScheme.error))],
         const SizedBox(height:20),
         FilledButton(onPressed:busy?null:submit,child:Padding(padding:const EdgeInsets.all(12),child:Text(busy?'جارٍ التحقق...':widget.setup?'إعداد المدير':'دخول'))),
+        if(noKeeper&&!widget.setup)TextButton(onPressed:busy?null:register,child:const Text('إنشاء حساب مسؤول المستودع')),
       ]))),
     ),
   )));
@@ -134,16 +142,17 @@ class _WorkspaceShellState extends State<WorkspaceShell>{
       if(!a.unitUser)(title:'لوحة التحكم',icon:Icons.dashboard_outlined,screen:DashboardPage(ops:o,actor:a)),
       if(a.admin)(title:'المستودعات',icon:Icons.warehouse_outlined,screen:WarehousePage(store:s,actor:a)),
       if(a.admin)(title:'الأصناف والتعيين',icon:Icons.category_outlined,screen:CatalogScreen(store:s.catalog,operations:o,actor:a)),
-      if(a.admin)(title:'الوحدات والحسابات',icon:Icons.manage_accounts_outlined,screen:AccountsPage(store:s,actor:a)),
+      if(a.role=='manager')(title:'الوحدات',icon:Icons.groups_outlined,screen:UnitsPage(ops:o,actor:a)),
+      if(a.admin)(title:'الحسابات',icon:Icons.manage_accounts_outlined,screen:AccountsPage(store:s,actor:a)),
       if(!a.unitUser)(title:'المخزون والتنبيهات',icon:Icons.inventory_2_outlined,screen:BalancesPage(ops:o,actor:a)),
-      if(!a.unitUser)(title:'التخزين',icon:Icons.move_to_inbox_outlined,screen:MovementPage(ops:o,actor:a,kind:'receipt')),
-      (title:'الصرف',icon:Icons.outbox_outlined,screen:IssuePage(ops:o,actor:a)),
+      if(a.manager)(title:'التخزين',icon:Icons.move_to_inbox_outlined,screen:MovementPage(ops:o,actor:a,kind:'receipt')),
+      if(a.manager)(title:'الصرف',icon:Icons.outbox_outlined,screen:IssuePage(ops:o,actor:a)),
       if(a.admin)(title:'الإنتاج والتجهيز',icon:Icons.factory_outlined,screen:MovementPage(ops:o,actor:a,kind:'production')),
-      if(!a.unitUser)(title:'الاستهلاك الداخلي',icon:Icons.restaurant_outlined,screen:MovementPage(ops:o,actor:a,kind:'internal')),
+      if(a.role=='manager')(title:'الاستهلاك الداخلي',icon:Icons.restaurant_outlined,screen:IssuePage(key:const ValueKey('internal'),ops:o,actor:a,internal:true)),
       if(a.admin)(title:'الأرصدة والتسويات',icon:Icons.balance_outlined,screen:AdjustmentsPage(ops:o,actor:a)),
-      (title:a.unitUser?'سجل صرف الوحدة':'التقارير وسجل الحركات',icon:Icons.assessment_outlined,screen:HistoryPage(ops:o,actor:a)),
+      (title:'التقارير وسجل العمليات',icon:Icons.assessment_outlined,screen:HistoryPage(ops:o,actor:a)),
       if(!a.unitUser)(title:'استيراد Excel',icon:Icons.upload_file_outlined,screen:ImportPage(ops:o,actor:a)),
-      if(a.admin)(title:'سجل العمليات',icon:Icons.history_outlined,screen:AuditPage(ops:o,actor:a)),
+      (title:'سجل العمليات',icon:Icons.history_outlined,screen:AuditPage(ops:o,actor:a)),
       if(a.admin)(title:'النسخ الاحتياطي',icon:Icons.backup_outlined,screen:BackupPage(store:s,actor:a,onLogout:widget.onLogout)),
       (title:'الإعدادات',icon:Icons.settings_outlined,screen:PasswordPage(ops:o,actor:a,onLogout:widget.onLogout)),
     ];

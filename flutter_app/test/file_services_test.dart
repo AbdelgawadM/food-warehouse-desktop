@@ -26,6 +26,15 @@ void main(){
     expect(String.fromCharCodes(data.take(4)),'%PDF');
     expect(data.length,greaterThan(1000));
   });
+  test('issue permit excludes ration and preserves leader snapshot',()async{
+    final report=ReportDocument.issue({'operation':1,'kind':'internal','leader':'القائد القديم','people':10,'days':2},
+      [{'item_name':'أرز','quantity':-2000000000,'measure':'جرام','portion':'100','portion_measure':'جرام'}]);
+    expect(report.headers, isNot(contains('نصيب الفرد')));
+    expect(report.subtitle,contains('القائد القديم'));
+    expect(report.subtitle,contains('الاستهلاك الداخلي'));
+    expect(report.rows.single[3],'2000');
+    expect(String.fromCharCodes((await FileServices.pdf(report)).take(4)),'%PDF');
+  });
   test('restore replaces local data and rejects a corrupt file',()async{
     final dir=await Directory.systemTemp.createTemp();
     final store=await WarehouseStore.open(p.join(dir.path,'working.sqlite3'));
@@ -36,7 +45,7 @@ void main(){
     await store.add('أ',actor:actor);
     final backup=p.join(dir.path,'backup.sqlite3');
     await FileServices.backup(o,actor,backup);
-    await store.add('ب',actor:actor);
+    await store.add('ب');
     await FileServices.restore(o,actor,backup);
     expect((await store.list()).single.name,'أ');
     final corrupt=await File(p.join(dir.path,'bad.sqlite3')).writeAsString('bad');

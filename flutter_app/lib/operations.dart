@@ -57,7 +57,7 @@ class Operations {
   Operations(this.db);
   final Database db;
   static const kinds = {
-    'receipt':'وارد','issue':'صرف الوحدات','internal':'استهلاك داخلي',
+    'receipt':'وارد','issue':'صرف','internal':'استهلاك داخلي',
     'production':'إنتاج','opening':'رصيد افتتاحي','adjustment_in':'تسوية إضافة','adjustment_out':'تسوية خصم',
   };
   static String today() => DateTime.now().toIso8601String().substring(0, 10);
@@ -105,7 +105,19 @@ class Operations {
         'CREATE INDEX IF NOT EXISTS lines_operation ON stock_lines(operation_id)',
         'CREATE INDEX IF NOT EXISTS lots_stock ON stock_lots(warehouse_id,item_id,remaining)',
       ]) { await t.execute(sql); }
+      for(final table in ['app_users','stock_operations']){
+        final cols=await t.rawQuery('PRAGMA table_info($table)');
+        if(!cols.any((c)=>c['name']=='leader')) await t.execute('ALTER TABLE $table ADD COLUMN leader TEXT');
+      }
+      await normalizeAccounts(t);
     });
+  }
+  // Preserve historical actor IDs; retire obsolete and duplicate logins.
+  static Future<void> normalizeAccounts(DatabaseExecutor t) async {
+    await t.execute("UPDATE app_users SET active=0 WHERE role='unit'");
+    for(final role in ['admin','manager']){
+      await t.rawUpdate("UPDATE app_users SET active=0 WHERE role=? AND active=1 AND id NOT IN (SELECT id FROM app_users WHERE role=? AND active=1 ORDER BY id LIMIT 1)",[role,role]);
+    }
   }
   static Future<String> _hash(String password, [List<int>? existingSalt]) async {
     final salt = existingSalt ?? List<int>.generate(16, (_) => Random.secure().nextInt(256));
@@ -124,8 +136,8 @@ class Operations {
     return diff == 0;
   }
   static void _credentials(String username, String password) {
-    if (username.trim().isEmpty || password.length < 8) {
-      throw const FormatException('اسم المستخدم مطلوب وكلمة المرور 8 أحرف على الأقل');
+    if (username.trim().isEmpty || password.trim().isEmpty) {
+      throw const FormatException('اسم المستخدم وكلمة المرور مطلوبان');
     }
   }
   static Future<void> audit(DatabaseExecutor t, int? actor, String action, Object detail) async {
@@ -144,7 +156,7 @@ class Operations {
   Future<Account> _account(DatabaseExecutor t, int id) async {
     final rows = await t.rawQuery('''SELECT u.*, o.warehouse_id AS unit_warehouse, o.active AS unit_active
        FROM app_users u LEFT JOIN operating_units o ON o.id=u.unit_id WHERE u.id=? AND u.active=1''',[id]);
-    if (rows.isEmpty || (rows.first['role']=='unit' && rows.first['unit_active']!=1)) {
+    if (rows.isEmpty || !['admin','manager'].contains(rows.first['role'])) {
       throw const FormatException('الحساب غير متاح');
     }
     final r=rows.first;
@@ -152,7 +164,7 @@ class Operations {
       (r['role']=='unit' ? r['unit_warehouse'] : r['warehouse_id']) as int?,r['unit_id'] as int?);
   }
   Future<Account> authenticate(String username,String password) async {
-    final rows=await db.query('app_users',where:'username=? COLLATE NOCASE AND active=1',whereArgs:[username.trim()]);
+    final rows=await db.query('app_users',where:"username=? COLLATE NOCASE AND active=1 AND role IN ('admin','manager')",whereArgs:[username.trim()]);
     if (rows.isEmpty || !await _verify(password,rows.first['password_hash'] as String)) {
       throw const FormatException('اسم المستخدم أو كلمة المرور غير صحيحين');
     }
@@ -230,39 +242,23 @@ class Operations {
       await audit(t,actor.id,'password','تغيير كلمة المرور');
     });
   }
-  Future<void> saveAccount(Account actor,{int? id,required String username,required String password,
-    required String role,int? warehouse,int? unitId,String unitName='',String leader='',bool active=true}) async {
-    if (!['admin','manager','unit'].contains(role) || username.trim().isEmpty ||
-        (role!='admin' && warehouse==null) || (role=='unit' && (unitName.trim().isEmpty || leader.trim().isEmpty))) {
-      throw const FormatException('أكمل بيانات الحساب والوحدة والمستودع');
-    }
-    if(id==null || password.isNotEmpty) _credentials(username,password);
-    final hash = id==null || password.isNotEmpty ? await _hash(password) : null;
+  Future<void> saveAccount(Account actor,{required int id,required String username,required String password,
+    required String role}) async {
+    if(!['admin','manager'].contains(role)||username.trim().isEmpty)throw const FormatException('بيانات الحساب غير صالحة');
+    if(password.isNotEmpty)_credentials(username,password);
+    final hash=password.isEmpty?null:await _hash(password);
     await db.transaction((t) async {
       await _guard(t,actor,admin:true);
-      if(id==actor.id && (!active || role!='admin')) throw const FormatException('لا يمكن تعطيل حساب المدير الحالي أو تغيير دوره');
-      if(id!=null){
-        final old=(await t.query('app_users',where:'id=?',whereArgs:[id])).single;
-        if(old['role']!=role) throw const FormatException('لا يمكن تغيير نوع حساب موجود؛ أنشئ حسابًا جديدًا');
-        unitId=old['unit_id'] as int?;
-      }
-      if(role=='unit'){
-        final values={'name':unitName.trim(),'leader':leader.trim(),'warehouse_id':warehouse,'active':active?1:0};
-        if(unitId==null) { unitId=await t.insert('operating_units',values); }
-        else { await t.update('operating_units',values,where:'id=?',whereArgs:[unitId]); }
-      }
-      final values={'username':username.trim(),if(hash!=null)'password_hash':hash,'role':role,
-        'warehouse_id':role=='manager'?warehouse:null,'unit_id':role=='unit'?unitId:null,'active':active?1:0};
-      if(id==null){ id=await t.insert('app_users',values); }
-      else { await t.update('app_users',values,where:'id=?',whereArgs:[id]); }
-      await audit(t,actor.id,'account','حساب $id: $username ($role), active=$active');
+      final existing=await t.query('app_users',where:'id=? AND role=? AND active=1',whereArgs:[id,role]);
+      if(existing.isEmpty)throw const FormatException('الحساب غير متاح');
+      await t.update('app_users',{'username':username.trim(),if(hash!=null)'password_hash':hash},where:'id=?',whereArgs:[id]);
+      await audit(t,actor.id,'account','تعديل حساب $id: $username ($role)');
     });
   }
   Future<List<RowData>> users(Account actor) async {
     await _guard(db,actor,admin:true);
-    return db.rawQuery('''SELECT u.id,u.username,u.role,u.active,u.unit_id,
-      COALESCE(o.warehouse_id,u.warehouse_id) warehouse_id,o.name unit_name,o.leader
-      FROM app_users u LEFT JOIN operating_units o ON o.id=u.unit_id ORDER BY u.username''');
+    return db.query('app_users',columns:['id','username','role','active','warehouse_id','leader'],
+      where:"active=1 AND role IN ('admin','manager')",orderBy:'role');
   }
   Future<List<RowData>> warehouses(Account actor) async {
     final a=await _guard(db,actor,unitAllowed:true);
@@ -273,6 +269,44 @@ class Operations {
     return db.query('operating_units',where:a.admin?'active=1':a.unitUser?'active=1 AND id=?':'active=1 AND warehouse_id=?',
       whereArgs:a.admin?null:[a.unitUser?a.unit:a.warehouse],orderBy:'name');
   }
+  Future<Account> _keeper(DatabaseExecutor t,Account actor) async {
+    final a=await _guard(t,actor);
+    if(a.role!='manager') throw const FormatException('لا توجد صلاحية لهذه العملية');
+    return a;
+  }
+  Future<bool> needsKeeper() async =>
+    (await db.query('app_users',where:"role='admin' AND active=1",limit:1)).isNotEmpty &&
+    (await db.query('warehouses',limit:1)).isNotEmpty &&
+    (await db.query('app_users',where:"role='manager' AND active=1",limit:1)).isEmpty;
+  Future<void> registerKeeper(String username,String password,String leader) async {
+    _credentials(username,password);
+    if(leader.trim().isEmpty) throw const FormatException('اسم قائد الوحدة مطلوب');
+    final hash=await _hash(password);
+    await db.transaction((t) async {
+      if((await t.query('app_users',where:"role='admin' AND active=1",limit:1)).isEmpty)throw const FormatException('يجب إعداد المدير أولاً');
+      if((await t.query('app_users',where:"role='manager' AND active=1",limit:1)).isNotEmpty) throw const FormatException('حساب مسؤول المستودع موجود بالفعل');
+      final ws=await t.query('warehouses',orderBy:'id',limit:1);
+      if(ws.isEmpty) throw const FormatException('مدير النظام لازم يضيف المستودع الأول');
+      final id=await t.insert('app_users',{'username':username.trim(),'password_hash':hash,'role':'manager','warehouse_id':ws.first['id'],'leader':leader.trim(),'active':1});
+      await audit(t,id,'account','إنشاء حساب مسؤول المستودع');
+    });
+  }
+  Future<String> leaderName(Account actor) async => ((await db.query('app_users',where:'id=?',whereArgs:[actor.id])).single['leader']??'') as String;
+  Future<void> setLeader(Account actor,String name) => db.transaction((t) async {
+    await _keeper(t,actor);
+    if(name.trim().isEmpty) throw const FormatException('اسم قائد الوحدة مطلوب');
+    final old=(await t.query('app_users',where:'id=?',whereArgs:[actor.id])).single['leader'];
+    await t.update('app_users',{'leader':name.trim()},where:'id=?',whereArgs:[actor.id]);
+    await audit(t,actor.id,'leader','تغيير القائد من ${old??''} إلى ${name.trim()}');
+  });
+  Future<void> saveUnit(Account actor,String name,{int? id}) => db.transaction((t) async {
+    final a=await _keeper(t,actor);
+    if(name.trim().isEmpty || name.trim()=='الاستهلاك الداخلي') throw const FormatException('اسم الوحدة مطلوب وغير محجوز');
+    if((await t.query('operating_units',where:'name=? AND id!=?',whereArgs:[name.trim(),id??0])).isNotEmpty) throw const FormatException('الاسم موجود بالفعل');
+    if(id==null){ await t.insert('operating_units',{'name':name.trim(),'leader':'','warehouse_id':a.warehouse,'active':1}); }
+    else if(await t.update('operating_units',{'name':name.trim()},where:'id=? AND warehouse_id=? AND active=1',whereArgs:[id,a.warehouse])!=1){throw const FormatException('الوحدة غير متاحة');}
+    await audit(t,actor.id,'unit',name.trim());
+  });
   Future<List<RowData>> items(Account actor) async {
     await _guard(db,actor,unitAllowed:true);
     return db.query('items',orderBy:'name');
@@ -297,9 +331,10 @@ class Operations {
     return n.toInt();
   }
   Future<List<RowData>> quote(Account actor,int assignment,int people,int days) async {
-    await _guard(db,actor,unitAllowed:true);
-    return _quote(db,assignment,people,days);
+    final a=await _guard(db,actor);
+    return (await _quote(db,assignment,people,days)).map((r)=>_reviewRow(r,a.admin)).toList();
   }
+  static RowData _reviewRow(RowData row,bool admin)=>admin?row:({...row}..remove('amount')..remove('measure'));
   Future<RowData> _header(DatabaseExecutor t,int id) async => (await t.query('stock_operations',where:'id=?',whereArgs:[id])).single;
 
   Future<void> _line(Transaction t,int op,int item,int quantity,String measure,
@@ -331,24 +366,29 @@ class Operations {
     }
     if(remaining!=0) throw FormatException('الرصيد المتاح غير كافٍ: ${itemRow['name']}');
   }
-  Future<int> issue(Account actor,{required int unit,required int assignment,required int people,required int days,
+  Future<int> issue(Account actor,{int? unit,Set<int>? items,required int assignment,required int people,required int days,
       required String day,required List<RowData> reviewed}) => db.transaction((t) async {
     date(day);
     if(day.compareTo(today())>0)throw const FormatException('لا يمكن اعتماد حركة بتاريخ مستقبلي');
-    final u=(await t.query('operating_units',where:'id=? AND active=1',whereArgs:[unit])).single;
-    final warehouse=u['warehouse_id'] as int;
-    final fresh=await _guard(t,actor,warehouse:warehouse,unitAllowed:true);
-    if(fresh.unitUser && fresh.unit!=unit) throw const FormatException('لا يمكن الصرف لوحدة أخرى');
-    final lines=await _quote(t,assignment,people,days);
-    if(jsonEncode(lines)!=jsonEncode(reviewed)) throw const FormatException('تغيرت الأنصبة؛ أعد مراجعة الصرف');
+    final fresh=await _keeper(t,actor);
+    final warehouse=fresh.warehouse!;
+    final units=unit==null?<RowData>[]:await t.query('operating_units',where:'id=? AND active=1 AND warehouse_id=?',whereArgs:[unit,warehouse]);
+    if(unit!=null&&units.isEmpty)throw const FormatException('الوحدة غير متاحة');
+    final u=units.firstOrNull;
+    final kind=u==null?'internal':'issue';
+    final all=await _quote(t,assignment,people,days);
+    final lines=all.where((l)=>items==null||items.contains(l['item_id'])).toList();
+    if(lines.isEmpty||(items!=null&&lines.length!=items.length))throw const FormatException('اختر صنفًا صالحًا واحدًا على الأقل');
+    final boss=(await t.query('app_users',where:'id=?',whereArgs:[fresh.id])).single;
+    if(jsonEncode(lines.map((r)=>_reviewRow(r,false)).toList())!=jsonEncode(reviewed)) throw const FormatException('تغيرت الكميات؛ أعد مراجعة الصرف');
     final type=(await t.query('assignment_types',where:'id=?',whereArgs:[assignment])).single;
-    final op=await t.insert('stock_operations',{'kind':'issue','warehouse_id':warehouse,'unit_id':unit,'assignment_id':assignment,
-      'unit_name':u['name'],'assignment_name':type['name'],'people':people,'days':days,'day':day,'actor_id':actor.id});
+    final op=await t.insert('stock_operations',{'kind':kind,'leader':boss['leader'],'warehouse_id':warehouse,'unit_id':unit,'assignment_id':assignment,
+      'unit_name':u==null?'الاستهلاك الداخلي':u['name'],'assignment_name':type['name'],'people':people,'days':days,'day':day,'actor_id':actor.id});
     for(final r in lines){
       await _line(t,op,r['item_id'] as int,-(r['quantity'] as int),r['base'] as String,
         portion:r['amount'] as String,portionMeasure:r['measure'] as String);
     }
-    await audit(t,actor.id,'issue','صرف رقم $op');
+    await audit(t,actor.id,kind,'صرف رقم $op');
     return op;
   });
 
@@ -363,13 +403,13 @@ class Operations {
     String document='',String supplier='',String notes=''}) async {
     date(day);
     if(day.compareTo(today())>0)throw const FormatException('لا يمكن اعتماد حركة بتاريخ مستقبلي');
-    if(!kinds.containsKey(kind)||kind=='issue'||lines.isEmpty) throw const FormatException('بيانات الحركة غير مكتملة');
+    if(!kinds.containsKey(kind)||['issue','internal'].contains(kind)||lines.isEmpty) throw const FormatException('بيانات الحركة غير مكتملة');
     final admin=['opening','adjustment_in','adjustment_out','production'].contains(kind);
     await _guard(t,actor,admin:admin,warehouse:warehouse);
+    if(kind=='receipt')await _keeper(t,actor);
     if(kind=='receipt' && (document.trim().isEmpty || supplier.trim().isEmpty || assignment==null)) {
       throw const FormatException('نوع التعيين والمستند والمورد مطلوبون');
     }
-    if(kind=='internal' && (people==null||people<=0)) throw const FormatException('عدد المستفيدين مطلوب');
     if(kind=='production' && outputs.isEmpty) throw const FormatException('أدخل المنتج النهائي');
     if(kind.startsWith('adjustment') && notes.trim().isEmpty) throw const FormatException('سبب التسوية مطلوب');
     String? assignmentName;
@@ -460,7 +500,7 @@ class Operations {
       FROM stock_operations o JOIN warehouses w ON w.id=o.warehouse_id JOIN app_users u ON u.id=o.actor_id
       WHERE (? IS NULL OR o.warehouse_id=?) AND (? IS NULL OR (o.unit_id=? AND o.kind='issue'))
         AND (?='' OR o.day>=?) AND (?='' OR o.day<=?) AND (?='' OR o.kind=?)
-        AND (?='' OR COALESCE(o.unit_name,'') LIKE ? OR w.name LIKE ? OR EXISTS(
+        AND (?='' OR (CASE WHEN o.kind='internal' THEN 'الاستهلاك الداخلي' ELSE COALESCE(o.unit_name,'') END) LIKE ? OR w.name LIKE ? OR EXISTS(
           SELECT 1 FROM stock_lines l WHERE l.operation_id=o.id AND l.item_name LIKE ?))
       ORDER BY o.day DESC,o.id DESC''',[a.admin||a.unitUser?null:a.warehouse,a.admin||a.unitUser?null:a.warehouse,a.unitUser?a.unit:null,a.unitUser?a.unit:null,
         from,from,to,to,kind,kind,search,'%$search%','%$search%','%$search%']);
@@ -471,7 +511,8 @@ class Operations {
     if(a.manager && h['warehouse_id']!=a.warehouse || a.unitUser && (h['unit_id']!=a.unit||h['kind']!='issue')) {
       throw const FormatException('لا توجد صلاحية لعرض العملية');
     }
-    return db.query('stock_lines',where:'operation_id=?',whereArgs:[id],orderBy:'id');
+    final rows=await db.query('stock_lines',where:'operation_id=?',whereArgs:[id],orderBy:'id');
+    return a.admin?rows:rows.map((r)=>(<String,Object?>{...r}..remove('portion')..remove('portion_measure'))).toList();
   }
   Future<List<RowData>> periodStock(Account actor,{required String from,required String to,String search=''}) async {
     final a=await _guard(db,actor);
@@ -497,15 +538,32 @@ class Operations {
     final result=<RowData>[];
     for(final h in headers){
       for(final l in await details(actor,h['id'] as int)){
-        if(search.isNotEmpty && ![l['item_name'],h['warehouse'],h['unit_name']].any((x)=>(x??'').toString().contains(search)))continue;
-        result.add({...h,...l,'operation':h['id']});
+        if(search.isNotEmpty && ![l['item_name'],h['warehouse'],h['kind']=='internal'?'الاستهلاك الداخلي':h['unit_name']].any((x)=>(x??'').toString().contains(search)))continue;
+        result.add({...h,...l,'operation':h['id'],if(h['kind']=='internal')'unit_name':'الاستهلاك الداخلي'});
       }
     }
     return result;
   }
+  Future<List<RowData>> unitIssueReport(Account actor,{String from='',String to='',String search='',String unit='',Set<String> days=const {}}) async {
+    final rows=await reportLines(actor,from:days.isEmpty?from:'',to:days.isEmpty?to:'',search:search);
+    final selected=rows.where((r)=>(days.isEmpty||days.contains(r['day']))&&
+      (r['kind']=='issue'||r['kind']=='internal')&&
+      (unit.isEmpty||(unit=='internal'?r['kind']=='internal':r['kind']=='issue'&&r['unit_id'].toString()==unit))).toList();
+    selected.sort((a,b)=>(a['day'] as String).compareTo(b['day'] as String));
+    return selected;
+  }
+  static List<RowData> unitIssueTotals(List<RowData> rows){
+    final totals=<(int,String),RowData>{};
+    for(final r in rows){
+      final key=(r['item_id'] as int,r['measure'] as String);
+      final previous=totals[key];
+      totals[key]={'item_name':r['item_name'],'measure':r['measure'],'quantity':((previous?['quantity'] as int?) ?? 0)-(r['quantity'] as int)};
+    }
+    return totals.values.toList();
+  }
   Future<List<RowData>> auditRows(Account actor) async {
-    await _guard(db,actor,admin:true);
-    return db.rawQuery('''SELECT a.*,u.username FROM audit_log a LEFT JOIN app_users u ON u.id=a.actor_id ORDER BY a.id DESC''');
+    final a=await _guard(db,actor);
+    return db.rawQuery('''SELECT a.*,u.username FROM audit_log a LEFT JOIN app_users u ON u.id=a.actor_id WHERE (? IS NULL OR a.actor_id=?) ORDER BY a.id DESC''',[a.admin?null:a.id,a.admin?null:a.id]);
   }
   Future<void> importReceipts(Account actor,List<ReceiptImport> rows) async {
     if(rows.isEmpty) throw const FormatException('الملف لا يحتوي بيانات');
